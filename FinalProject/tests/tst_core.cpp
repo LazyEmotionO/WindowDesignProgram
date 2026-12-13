@@ -1,0 +1,593 @@
+#include "cfhtml.h"
+#include "edgegeometry.h"
+#include "mimeextract.h"
+#include "peerservice.h"
+#include "pocketstore.h"
+#include "transferprotocol.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QtEndian>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QImage>
+#include <QMimeData>
+#include <QRandomGenerator>
+#include <QSignalSpy>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QTimer>
+#include <QUdpSocket>
+#include <QTest>
+#include <QUrl>
+
+#include <memory>
+
+namespace {
+
+// Builds a CF_HTML payload the way browsers do, with correct byte offsets.
+QByteArray makeCfHtml(const QByteArray &fragment, const QByteArray &sourceUrl)
+{
+    const QByteArray prefix = "<html><body>\r\n<!--StartFragment-->";
+    const QByteArray suffix = "<!--EndFragment-->\r\n</body>\r\n</html>";
+    QByteArray header = "Version:0.9\r\nStartHTML:%1\r\nEndHTML:%2\r\nStartFragment:%3\r\nEndFragment:%4\r\n";
+    if (!sourceUrl.isEmpty())
+        header += "SourceURL:" + sourceUrl + "\r\n";
+    const auto pad = [](qsizetype v) { return QByteArray::number(v).rightJustified(10, '0'); };
+    const qsizetype headerSize = header.size() - 8 + 40; // four %n placeholders become 10 digits each
+    const qsizetype startHtml = headerSize;
+    const qsizetype startFragment = startHtml + prefix.size();
+    const qsizetype endFragment = startFragment + fragment.size();
+    const qsizetype endHtml = endFragment + suffix.size();
+    header.replace("%1", pad(startHtml));
+    header.replace("%2", pad(endHtml));
+    header.replace("%3", pad(startFragment));
+    header.replace("%4", pad(endFragment));
+    return header + prefix + fragment + suffix;
+}
+
+QString windowsHtmlMime()
+{
+    return windowsMimeType("HTML Format");
+}
+
+} // namespace
+
+class TestCore : public QObject
+{
+    Q_OBJECT
+
+private slots:
+    // ---- CF_HTML -------------------------------------------------------
+    void cfHtmlReadsSourceUrlAndFragment()
+    {
+        const QByteArray raw = makeCfHtml("<b>重點段落</b>", "https://example.com/article?id=7");
+        const CfHtml parsed = parseCfHtml(raw);
+        QVERIFY(parsed.valid);
+        QCOMPARE(parsed.sourceUrl, QStringLiteral("https://example.com/article?id=7"));
+        QCOMPARE(parsed.fragment, QStringLiteral("<b>重點段落</b>"));
+    }
+
+    void cfHtmlWithoutSourceUrlStillGivesFragment()
+    {
+        const CfHtml parsed = parseCfHtml(makeCfHtml("plain", QByteArray()));
+        QVERIFY(parsed.valid);
+        QVERIFY(parsed.sourceUrl.isEmpty());
+        QCOMPARE(parsed.fragment, QStringLiteral("plain"));
+    }
+
+    void cfHtmlFallsBackToMarkersWhenOffsetsAreWrong()
+    {
+        QByteArray raw = makeCfHtml("abc", "https://x.test/");
+        raw.replace("StartFragment:", "StartFragment:9"); // corrupt the offset
+        const CfHtml parsed = parseCfHtml(raw);
+        QCOMPARE(parsed.fragment, QStringLiteral("abc"));
+    }
+
+    void cfHtmlRejectsNonCfHtml()
+    {
+        QVERIFY(!parseCfHtml("<html>no header</html>").valid);
+        QVERIFY(!parseCfHtml(QByteArray()).valid);
+    }
+
+    // ---- Edge geometry ------------------------------------------------
+    void singleScreenHasFullHeightEdges()
+    {
+        const QList<QRect> screens{QRect(0, 0, 1920, 1080)};
+        QCOMPARE(outerEdgeSegments(screens, ScreenEdge::Left, 2), QList<QRect>{QRect(0, 0, 2, 1080)});
+        QCOMPARE(outerEdgeSegments(screens, ScreenEdge::Right, 2), QList<QRect>{QRect(1918, 0, 2, 1080)});
+    }
+
+    void sideBySideScreensShareNoInnerEdge()
+    {
+        const QList<QRect> screens{QRect(0, 0, 1920, 1080), QRect(1920, 0, 1920, 1080)};
+        QCOMPARE(outerEdgeSegments(screens, ScreenEdge::Left, 2), QList<QRect>{QRect(0, 0, 2, 1080)});
+        QCOMPARE(outerEdgeSegments(screens, ScreenEdge::Right, 2), QList<QRect>{QRect(3838, 0, 2, 1080)});
+    }
+
+    void offsetScreensExposePartOfTheInnerEdge()
+    {
+        // The layout on the development machine: 2560x1440 on the left, 1920x1080 to the right, 148 px lower.
+        const QList<QRect> screens{QRect(0, 0, 2560, 1440), QRect(2560, 148, 1920, 1080)};
+        const QList<QRect> right = outerEdgeSegments(screens, ScreenEdge::Right, 2);
+        QCOMPARE(right.size(), 3);
+        QVERIFY(right.contains(QRect(2558, 0, 2, 148)));
+        QVERIFY(right.contains(QRect(2558, 1228, 2, 212)));
+        QVERIFY(right.contains(QRect(4478, 148, 2, 1080)));
+        const QList<QRect> rightLong = outerEdgeSegments(screens, ScreenEdge::Right, 2, 200);
+        QCOMPARE(rightLong.size(), 2); // the 148 px sliver is dropped
+    }
+
+    void stackedScreensBothKeepSideEdges()
+    {
+        const QList<QRect> screens{QRect(0, 0, 1920, 1080), QRect(0, 1080, 1920, 1080)};
+        QCOMPARE(outerEdgeSegments(screens, ScreenEdge::Left, 1).size(), 2);
+        QCOMPARE(outerEdgeSegments(screens, ScreenEdge::Right, 1).size(), 2);
+    }
+
+    // ---- Transfer protocol --------------------------------------------
+    void frameRoundTripByteByByte()
+    {
+        TransferHeader header;
+        header.kind = QStringLiteral("text");
+        header.name = QStringLiteral("筆記.txt");
+        header.mime = QStringLiteral("text/plain");
+        const QByteArray payload = QStringLiteral("跨裝置傳送測試").toUtf8();
+        header.size = payload.size();
+        header.sha256 = QString::fromLatin1(QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex());
+
+        const QByteArray stream = encodeFrameHeader(header) + payload;
+        FrameDecoder decoder;
+        QByteArray collected;
+        for (char byte : stream) {
+            QVERIFY(decoder.feed(QByteArray(1, byte)));
+            collected += decoder.takePayload();
+        }
+        QVERIFY(decoder.finished());
+        QCOMPARE(decoder.header().name, header.name);
+        QCOMPARE(decoder.header().sha256, header.sha256);
+        QCOMPARE(collected, payload);
+    }
+
+    void frameRejectsBadMagic()
+    {
+        FrameDecoder decoder;
+        QVERIFY(!decoder.feed(QByteArray("NOPE\0\0\0\0", 8)));
+        QVERIFY(!decoder.errorString().isEmpty());
+    }
+
+    void frameRejectsMoreDataThanAnnounced()
+    {
+        TransferHeader header;
+        header.kind = QStringLiteral("text");
+        header.size = 3;
+        FrameDecoder decoder;
+        QVERIFY(!decoder.feed(encodeFrameHeader(header) + "abcd"));
+    }
+
+    void frameRejectsHugeHeader()
+    {
+        QByteArray bad = "EDGF";
+        bad += QByteArray::fromHex("7fffffff");
+        FrameDecoder decoder;
+        QVERIFY(!decoder.feed(bad));
+    }
+
+    // ---- Pocket store --------------------------------------------------
+    void pocketSaveLoadRoundTrip()
+    {
+        QTemporaryDir dir;
+        PocketStore store;
+        store.add(makeItem(QStringLiteral("a"), QStringLiteral("第一段"), QStringLiteral("https://a.test/p1")));
+        store.add(makeItem(QStringLiteral("b"), QStringLiteral("第二段"), QString()));
+        const QString path = dir.filePath(QStringLiteral("pocket.json"));
+        QVERIFY(store.save(path));
+
+        PocketStore loaded;
+        QVERIFY(loaded.load(path));
+        QCOMPARE(loaded.items().size(), 2);
+        QCOMPARE(loaded.items().at(0).text, QStringLiteral("第一段"));
+        QCOMPARE(loaded.items().at(0).source.url, QStringLiteral("https://a.test/p1"));
+        QCOMPARE(loaded.items().at(1).source.processName, QStringLiteral("notepad.exe"));
+    }
+
+    void markdownGroupsBySource()
+    {
+        PocketStore store;
+        store.add(makeItem(QStringLiteral("1"), QStringLiteral("甲"), QStringLiteral("https://a.test/page#x")));
+        store.add(makeItem(QStringLiteral("2"), QStringLiteral("乙"), QString()));
+        store.add(makeItem(QStringLiteral("3"), QStringLiteral("丙"), QStringLiteral("https://a.test/page#y")));
+        const QString md = store.toMarkdown();
+        QCOMPARE(md.count(QStringLiteral("\n## ")), 2); // same page = one group, notepad = another
+        QVERIFY(md.indexOf(QStringLiteral("甲")) < md.indexOf(QStringLiteral("丙")));
+        QVERIFY(md.contains(QStringLiteral("https://a.test/page")));
+    }
+
+    void markdownExportCopiesImages()
+    {
+        QTemporaryDir dir;
+        QImage image(4, 4, QImage::Format_ARGB32);
+        image.fill(Qt::red);
+        const QString imagePath = dir.filePath(QStringLiteral("cap.png"));
+        QVERIFY(image.save(imagePath));
+        PocketItem item = makeItem(QStringLiteral("img"), QString(), QStringLiteral("https://a.test/"));
+        item.kind = QStringLiteral("image");
+        item.imagePath = imagePath;
+        PocketStore store;
+        store.add(item);
+        const QString mdPath = dir.filePath(QStringLiteral("out/notes.md"));
+        QVERIFY(store.exportMarkdown(mdPath));
+        QVERIFY(QFile::exists(dir.filePath(QStringLiteral("out/notes_images/img.png"))));
+        QFile md(mdPath);
+        QVERIFY(md.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(md.readAll()).contains(QStringLiteral("](notes_images/img.png)")));
+    }
+
+    // ---- Drop data extraction -----------------------------------------
+    void extractPrefersCfHtmlSourceUrl()
+    {
+        QMimeData mime;
+        mime.setText(QStringLiteral("selected text"));
+        mime.setData(windowsHtmlMime(), makeCfHtml("selected text", "https://news.test/a"));
+        const ExtractedContent c = extractContent(mime);
+        QCOMPARE(c.kind, QStringLiteral("text"));
+        QCOMPARE(c.sourceUrl, QStringLiteral("https://news.test/a"));
+        QCOMPARE(c.urlMethod, QStringLiteral("cf_html"));
+    }
+
+    void extractLocalFiles()
+    {
+        QTemporaryDir dir;
+        const QString file = dir.filePath(QStringLiteral("a.txt"));
+        QFile f(file);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.close();
+        QMimeData mime;
+        mime.setUrls({QUrl::fromLocalFile(file)});
+        const ExtractedContent c = extractContent(mime);
+        QCOMPARE(c.kind, QStringLiteral("files"));
+        QCOMPARE(c.files, QStringList{file});
+    }
+
+    void extractImage()
+    {
+        QImage image(2, 2, QImage::Format_RGB32);
+        image.fill(Qt::blue);
+        QMimeData mime;
+        mime.setImageData(image);
+        QCOMPARE(extractContent(mime).kind, QStringLiteral("image"));
+    }
+
+    void extractCopiedWebImageIsImage()
+    {
+        // "Copy image" in a browser puts the bitmap plus the image's web address on the clipboard.
+        QImage image(3, 3, QImage::Format_RGB32);
+        image.fill(Qt::green);
+        QMimeData mime;
+        mime.setImageData(image);
+        mime.setUrls({QUrl(QStringLiteral("https://example.com/photo.png"))});
+        QCOMPARE(extractContent(mime).kind, QStringLiteral("image"));
+    }
+
+    void imageFilesAreRecognisedByExtension()
+    {
+        QVERIFY(isImageFile(QStringLiteral("C:/x/截圖.PNG")));
+        QVERIFY(isImageFile(QStringLiteral("photo.jpeg")));
+        QVERIFY(!isImageFile(QStringLiteral("report.pdf")));
+        QVERIFY(!isImageFile(QStringLiteral("noextension")));
+    }
+
+    void removeItemsDeletesOnlyListedItemsOnce()
+    {
+        PocketStore store;
+        for (const QString &id : {QStringLiteral("a"), QStringLiteral("b"), QStringLiteral("c")})
+            store.add(makeItem(id, id, QString()));
+        QSignalSpy changed(&store, &PocketStore::changed);
+        QCOMPARE(store.removeItems({QStringLiteral("a"), QStringLiteral("c"), QStringLiteral("missing")}), 2);
+        QCOMPARE(changed.count(), 1);
+        QCOMPARE(store.items().size(), 1);
+        QCOMPARE(store.items().first().id, QStringLiteral("b"));
+        QCOMPARE(store.removeItems({QStringLiteral("missing")}), 0);
+        QCOMPARE(changed.count(), 1);
+    }
+
+    void copiedImageIsPictureOnly()
+    {
+        // On the clipboard a picture must be offered without a file, or Word/PowerPoint
+        // may paste a file object instead of the image. A drag also carries the file
+        // so Explorer can accept it.
+        QTemporaryDir dir;
+        QImage image(5, 4, QImage::Format_RGB32);
+        image.fill(Qt::darkCyan);
+        const QString path = dir.filePath(QStringLiteral("shot.png"));
+        QVERIFY(image.save(path));
+        PocketItem item = makeItem(QStringLiteral("img"), QString(), QString());
+        item.kind = QStringLiteral("image");
+        item.imagePath = path;
+
+        std::unique_ptr<QMimeData> clip(createMimeData(item, MimePurpose::Clipboard));
+        QVERIFY(clip->hasImage());
+        QVERIFY(!clip->hasUrls());
+        QCOMPARE(qvariant_cast<QImage>(clip->imageData()).size(), QSize(5, 4));
+
+        std::unique_ptr<QMimeData> drag(createMimeData(item, MimePurpose::Drag));
+        QVERIFY(drag->hasImage());
+        QCOMPARE(drag->urls(), QList<QUrl>{QUrl::fromLocalFile(path)});
+    }
+
+    void copiedTextKeepsFormatting()
+    {
+        PocketItem item = makeItem(QStringLiteral("t"), QStringLiteral("粗體文字"), QString());
+        item.kind = QStringLiteral("html");
+        item.html = QStringLiteral("<b>粗體文字</b>");
+        std::unique_ptr<QMimeData> clip(createMimeData(item, MimePurpose::Clipboard));
+        QCOMPARE(clip->text(), QStringLiteral("粗體文字"));
+        QVERIFY(clip->html().contains(QStringLiteral("<b>")));
+    }
+
+    void copiedFilesAreAFileList()
+    {
+        PocketItem item = makeItem(QStringLiteral("f"), QString(), QString());
+        item.kind = QStringLiteral("files");
+        item.files = {QStringLiteral("C:/data/a.xlsx"), QStringLiteral("C:/data/b.pdf")};
+        std::unique_ptr<QMimeData> clip(createMimeData(item, MimePurpose::Clipboard));
+        QCOMPARE(clip->urls().size(), 2);
+        QVERIFY(!clip->hasImage());
+    }
+
+    void extractHtmlFallsBackToPlainText()
+    {
+        QMimeData mime;
+        mime.setHtml(QStringLiteral("<p>Hello <b>world</b></p>"));
+        const ExtractedContent c = extractContent(mime);
+        QCOMPARE(c.kind, QStringLiteral("html"));
+        QCOMPARE(c.text.trimmed(), QStringLiteral("Hello world"));
+    }
+
+    void transferHeaderCarriesSource()
+    {
+        TransferHeader header;
+        header.kind = QStringLiteral("text");
+        header.size = 3;
+        header.sourceTitle = QStringLiteral("反向傳播 - 維基百科 - Google Chrome");
+        header.sourceProcess = QStringLiteral("chrome.exe");
+        header.sourceUrl = QStringLiteral("https://zh.wikipedia.org/wiki/反向传播算法");
+        header.sourceUrlMethod = QStringLiteral("cf_html");
+        header.capturedAt = QStringLiteral("2026-12-08T21:05:07.123");
+        FrameDecoder decoder;
+        QVERIFY(decoder.feed(encodeFrameHeader(header) + "abc"));
+        QVERIFY(decoder.finished());
+        QCOMPARE(decoder.header().sourceTitle, header.sourceTitle);
+        QCOMPARE(decoder.header().sourceProcess, header.sourceProcess);
+        QCOMPARE(decoder.header().sourceUrl, header.sourceUrl);
+        QCOMPARE(decoder.header().sourceUrlMethod, header.sourceUrlMethod);
+        QCOMPARE(decoder.header().capturedAt, header.capturedAt);
+    }
+
+    void transferHeaderWithoutSourceStaysCompatible()
+    {
+        // A header from an older EdgeFlow has no "source" object at all.
+        const QByteArray json = R"({"v":1,"kind":"text","name":"","mime":"text/plain","size":2,"sha256":"","senderId":"x","senderName":"Old"})";
+        QByteArray frame("EDGF");
+        char length[4];
+        qToBigEndian<quint32>(quint32(json.size()), length);
+        frame.append(length, 4);
+        frame.append(json);
+        frame.append("hi");
+        FrameDecoder decoder;
+        QVERIFY(decoder.feed(frame));
+        QVERIFY(decoder.finished());
+        QVERIFY(decoder.header().sourceUrl.isEmpty());
+        QVERIFY(decoder.header().sourceTitle.isEmpty());
+        QCOMPARE(decoder.header().senderName, QStringLiteral("Old"));
+    }
+
+    void pocketItemKeepsWhoSentIt()
+    {
+        PocketItem item = makeItem(QStringLiteral("r"), QStringLiteral("收到的"), QStringLiteral("https://a.test/p"));
+        item.receivedFrom = QStringLiteral("主力機");
+        QCOMPARE(PocketItem::fromJson(item.toJson()).receivedFrom, QStringLiteral("主力機"));
+        QVERIFY(PocketItem::fromJson(makeItem(QStringLiteral("n"), QStringLiteral("x"), QString()).toJson()).receivedFrom.isEmpty());
+    }
+
+    void pocketDataNamesItsPocketItem()
+    {
+        // Dragging or copying a snippet out of the pocket must keep a link to it, so
+        // sending it on can use the provenance stored with the snippet.
+        PocketItem item = makeItem(QStringLiteral("item-42"), QStringLiteral("片段"), QStringLiteral("https://a.test/p"));
+        for (const MimePurpose purpose : {MimePurpose::Drag, MimePurpose::Clipboard}) {
+            std::unique_ptr<QMimeData> mime(createMimeData(item, purpose));
+            QCOMPARE(extractContent(*mime).pocketItemId, QStringLiteral("item-42"));
+        }
+        QMimeData foreign;
+        foreign.setText(QStringLiteral("from another app"));
+        QVERIFY(extractContent(foreign).pocketItemId.isEmpty());
+    }
+
+    // ---- Peer service over loopback -----------------------------------
+    void transferDeliversSourceToReceiver()
+    {
+        QTemporaryDir dir;
+        PeerService peerA(loopbackOptions(QStringLiteral("A"), 45631, 45632, dir.filePath(QStringLiteral("a"))));
+        PeerService peerB(loopbackOptions(QStringLiteral("B"), 45632, 45631, dir.filePath(QStringLiteral("b"))));
+        QString error;
+        QVERIFY2(peerA.start(&error), qPrintable(error));
+        QVERIFY2(peerB.start(&error), qPrintable(error));
+        QTRY_VERIFY_WITH_TIMEOUT(!peerA.peers().isEmpty(), 5000);
+
+        QSignalSpy received(&peerB, &PeerService::itemReceived);
+        const QString path = dir.filePath(QStringLiteral("notes.txt"));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("notes");
+        file.close();
+        TransferHeader meta;
+        meta.sourceTitle = QStringLiteral("報告.docx - Word");
+        meta.sourceProcess = QStringLiteral("WINWORD.EXE");
+        peerA.sendFile(peerA.peers().first().id, path, meta);
+
+        QTRY_COMPARE_WITH_TIMEOUT(received.size(), 1, 5000);
+        const ReceivedItem item = received.first().first().value<ReceivedItem>();
+        QCOMPARE(item.header.kind, QStringLiteral("file"));
+        QCOMPARE(item.header.name, QStringLiteral("notes.txt"));
+        QCOMPARE(item.header.sourceTitle, QStringLiteral("報告.docx - Word"));
+        QCOMPARE(item.header.sourceProcess, QStringLiteral("WINWORD.EXE"));
+    }
+
+    void localAddressesAreUsableIPv4()
+    {
+        for (const QString &text : PeerService::localIPv4Addresses()) {
+            const QHostAddress address(text);
+            QCOMPARE(address.protocol(), QAbstractSocket::IPv4Protocol);
+            QVERIFY2(!address.isLoopback(), qPrintable(text));
+        }
+    }
+
+    void slowTransferIsNotCutOffWhileItProgresses()
+    {
+        // Wi-Fi is far slower than loopback: a big file may take minutes. Only a stall
+        // (no progress for sendIdleTimeoutMs) may fail the transfer, not its total time.
+        QTemporaryDir dir;
+        PeerServiceOptions a = loopbackOptions(QStringLiteral("A"), 45621, 45629, dir.filePath(QStringLiteral("a")));
+        a.sendIdleTimeoutMs = 1000;
+        PeerService sender(a);
+        QString error;
+        QVERIFY2(sender.start(&error), qPrintable(error));
+        SlowReceiver receiver;
+        QVERIFY(receiver.start(45621, 2 * 1024 * 1024, 100)); // a slow link: a few MB/s
+        QTRY_VERIFY_WITH_TIMEOUT(!sender.peers().isEmpty(), 3000);
+
+        QSignalSpy finished(&sender, &PeerService::sendFinished);
+        TransferHeader header;
+        header.kind = QStringLiteral("file");
+        header.name = QStringLiteral("big.bin");
+        sender.send(QStringLiteral("slow"), header, QByteArray(24 * 1024 * 1024, 'x'));
+
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 20000);
+        QVERIFY2(finished.first().at(1).toBool(), qPrintable(finished.first().at(4).toString()));
+        QVERIFY2(finished.first().at(3).toLongLong() > 2 * a.sendIdleTimeoutMs,
+                 "the transfer should have lasted longer than the idle timeout");
+    }
+
+    void stalledTransferFailsAfterIdleTimeout()
+    {
+        QTemporaryDir dir;
+        PeerServiceOptions a = loopbackOptions(QStringLiteral("A"), 45623, 45629, dir.filePath(QStringLiteral("a")));
+        a.sendIdleTimeoutMs = 500;
+        PeerService sender(a);
+        QString error;
+        QVERIFY2(sender.start(&error), qPrintable(error));
+        SlowReceiver receiver;
+        QVERIFY(receiver.start(45623, 64 * 1024, 0)); // accepts, then never reads or replies
+        QTRY_VERIFY_WITH_TIMEOUT(!sender.peers().isEmpty(), 3000);
+
+        QSignalSpy finished(&sender, &PeerService::sendFinished);
+        TransferHeader header;
+        header.kind = QStringLiteral("text");
+        sender.send(QStringLiteral("slow"), header, QByteArray("hello"));
+
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
+        QVERIFY(!finished.first().at(1).toBool());
+        QVERIFY2(finished.first().at(4).toString().contains(QStringLiteral("逾時")), qPrintable(finished.first().at(4).toString()));
+    }
+
+    void peerLoopbackTransfer()
+    {
+        QTemporaryDir dir;
+        PeerServiceOptions a = loopbackOptions(QStringLiteral("A"), 45611, 45612, dir.filePath(QStringLiteral("a")));
+        PeerServiceOptions b = loopbackOptions(QStringLiteral("B"), 45612, 45611, dir.filePath(QStringLiteral("b")));
+        PeerService peerA(a), peerB(b);
+        QString error;
+        QVERIFY2(peerA.start(&error), qPrintable(error));
+        QVERIFY2(peerB.start(&error), qPrintable(error));
+        QTRY_VERIFY_WITH_TIMEOUT(!peerA.peers().isEmpty() && !peerB.peers().isEmpty(), 5000);
+
+        QSignalSpy received(&peerB, &PeerService::itemReceived);
+        QSignalSpy finished(&peerA, &PeerService::sendFinished);
+        QByteArray payload(256 * 1024, Qt::Uninitialized);
+        QRandomGenerator::global()->fillRange(reinterpret_cast<quint32 *>(payload.data()), payload.size() / 4);
+        TransferHeader header;
+        header.kind = QStringLiteral("file");
+        header.name = QStringLiteral("blob.bin");
+        peerA.send(peerA.peers().first().id, header, payload);
+
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 5000);
+        QVERIFY2(finished.first().at(1).toBool(), qPrintable(finished.first().at(4).toString()));
+        QTRY_COMPARE_WITH_TIMEOUT(received.size(), 1, 5000);
+        const ReceivedItem item = received.first().first().value<ReceivedItem>();
+        QVERIFY(item.integrityOk);
+        QFile saved(item.filePath);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QCOMPARE(saved.readAll(), payload);
+    }
+
+private:
+    static PocketItem makeItem(const QString &id, const QString &text, const QString &url)
+    {
+        PocketItem item;
+        item.id = id;
+        item.kind = QStringLiteral("text");
+        item.text = text;
+        item.capturedAt = QDateTime::currentDateTime();
+        item.source.url = url;
+        item.source.urlMethod = url.isEmpty() ? QString() : QStringLiteral("cf_html");
+        item.source.windowTitle = url.isEmpty() ? QStringLiteral("無標題 - 記事本") : QStringLiteral("文章 - Google Chrome");
+        item.source.processName = url.isEmpty() ? QStringLiteral("notepad.exe") : QStringLiteral("chrome.exe");
+        return item;
+    }
+
+    // A stand-in receiver on 127.0.0.1 that announces itself to `sender` and then
+    // reads `chunk` bytes every `everyMs` (0 = never reads, never replies).
+    struct SlowReceiver
+    {
+        QTcpServer server;
+        QTimer pump;
+        QTcpSocket *socket = nullptr;
+        FrameDecoder decoder;
+
+        bool start(quint16 senderDiscoveryPort, qint64 chunk, int everyMs)
+        {
+            if (!server.listen(QHostAddress::LocalHost))
+                return false;
+            QObject::connect(&server, &QTcpServer::newConnection, &server, [this, chunk, everyMs] {
+                socket = server.nextPendingConnection();
+                socket->setReadBufferSize(chunk);
+                if (everyMs <= 0)
+                    return;
+                QObject::connect(&pump, &QTimer::timeout, socket, [this, chunk] {
+                    decoder.feed(socket->read(chunk));
+                    if (decoder.finished()) {
+                        pump.stop();
+                        socket->write("OK\n");
+                    }
+                });
+                pump.start(everyMs);
+            });
+            const QByteArray hello = QJsonDocument(QJsonObject{{QStringLiteral("app"), QStringLiteral("EdgeFlow")},
+                                                               {QStringLiteral("v"), 1},
+                                                               {QStringLiteral("id"), QStringLiteral("slow")},
+                                                               {QStringLiteral("name"), QStringLiteral("Slow")},
+                                                               {QStringLiteral("tcp"), int(server.serverPort())}})
+                                         .toJson(QJsonDocument::Compact);
+            QUdpSocket udp;
+            return udp.writeDatagram(hello, QHostAddress::LocalHost, senderDiscoveryPort) == hello.size();
+        }
+    };
+
+    static PeerServiceOptions loopbackOptions(const QString &name, quint16 port, quint16 targetPort, const QString &dir)
+    {
+        PeerServiceOptions o;
+        o.deviceName = name;
+        o.bindAddress = QHostAddress::LocalHost;
+        o.discoveryPort = port;
+        o.discoveryTargets = {{QHostAddress::LocalHost, targetPort}};
+        o.receiveDir = dir;
+        o.announceIntervalMs = 200;
+        return o;
+    }
+};
+
+QTEST_MAIN(TestCore)
+#include "tst_core.moc"

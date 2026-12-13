@@ -1,4 +1,4 @@
-QT += widgets
+QT += core gui widgets network concurrent
 
 CONFIG += c++17
 
@@ -6,15 +6,25 @@ CONFIG += c++17
 # In order to do so, uncomment the following line.
 #DEFINES += QT_DISABLE_DEPRECATED_BEFORE=0x060000    # disables all the APIs deprecated before Qt 6.0.0
 
+include(core/core.pri)
+include(platform/platform.pri)
+
 SOURCES += \
+    appoptions.cpp \
+    dragmonitor.cpp \
+    edgestrip.cpp \
     main.cpp \
-    mainwindow.cpp
+    mainwindow.cpp \
+    selftest.cpp \
+    testlog.cpp
 
 HEADERS += \
-    mainwindow.h
-
-FORMS += \
-    mainwindow.ui
+    appoptions.h \
+    dragmonitor.h \
+    edgestrip.h \
+    mainwindow.h \
+    selftest.h \
+    testlog.h
 
 # Default rules for deployment.
 qnx: target.path = /tmp/$${TARGET}/bin

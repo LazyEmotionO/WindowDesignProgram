@@ -1,36 +1,1215 @@
 #include "mainwindow.h"
-#include "ui_mainwindow.h"
 
+#include "edgestrip.h"
+#include "globalhotkey.h"
+#include "screenedges.h"
+#include "testlog.h"
+#include "uiaurl.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QBuffer>
+#include <QClipboard>
+#include <QCloseEvent>
+#include <QKeyEvent>
+#include <QDir>
+#include <QDockWidget>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QHeaderView>
+#include <QJsonArray>
+#include <QLabel>
+#include <QListWidget>
+#include <QMenu>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QScreen>
+#include <QSplitter>
+#include <QStandardPaths>
 #include <QStatusBar>
 #include <QStyle>
+#include <QSystemTrayIcon>
+#include <QTextBrowser>
+#include <QToolBar>
+#include <QTreeWidget>
+#include <QUrl>
+#include <QUuid>
+#include <QVBoxLayout>
+#include <QtConcurrent/QtConcurrentRun>
 
-MainWindow::MainWindow(QWidget *parent)
-    : QMainWindow(parent)
-    , ui(new Ui::MainWindow)
+#include <functional>
+
+namespace {
+
+constexpr int kStripThickness = 2;   // device-independent pixels
+constexpr int kMinEdgeLength = 200;  // ignore slivers of edge shorter than this
+constexpr int kIdRole = Qt::UserRole;
+
+// Lets pocket snippets be dragged out (into Word, Explorer, or onto the portal strip)
+// and copied with Ctrl+C.
+class PocketTree : public QTreeWidget
 {
-    ui->setupUi(this);
+public:
+    using MimeProvider = std::function<QMimeData *(const QString &id)>;
 
-    ui->actionOpen->setIcon(style()->standardIcon(QStyle::SP_DialogOpenButton));
-    ui->actionSave->setIcon(style()->standardIcon(QStyle::SP_DialogSaveButton));
+    explicit PocketTree(MimeProvider provider, QWidget *parent = nullptr)
+        : QTreeWidget(parent)
+        , m_provider(std::move(provider))
+    {
+        setDragEnabled(true);
+        setDragDropMode(QAbstractItemView::DragOnly);
+    }
+
+    void setCopyHandler(std::function<void()> handler) { m_onCopy = std::move(handler); }
+
+protected:
+    // Item views have a built-in Ctrl+C that copies only the row's text; claim the
+    // key here so Ctrl+C copies the whole snippet (picture, formatted text or files).
+    bool event(QEvent *event) override
+    {
+        if (event->type() == QEvent::ShortcutOverride && static_cast<QKeyEvent *>(event)->matches(QKeySequence::Copy)) {
+            event->accept();
+            return true;
+        }
+        return QTreeWidget::event(event);
+    }
+
+    void keyPressEvent(QKeyEvent *event) override
+    {
+        if (event->matches(QKeySequence::Copy)) {
+            if (m_onCopy)
+                m_onCopy();
+            event->accept();
+            return;
+        }
+        QTreeWidget::keyPressEvent(event);
+    }
+
+    QStringList mimeTypes() const override
+    {
+        return {QStringLiteral("text/plain"), QStringLiteral("text/html"), QStringLiteral("text/uri-list")};
+    }
+
+    QMimeData *mimeData(const QList<QTreeWidgetItem *> &items) const override
+    {
+        if (items.isEmpty())
+            return nullptr;
+        // With several rows selected, drag the row under the cursor (the current one).
+        const QTreeWidgetItem *item = items.contains(currentItem()) ? currentItem() : items.first();
+        const QString id = item->data(0, kIdRole).toString();
+        return id.isEmpty() ? nullptr : m_provider(id);
+    }
+
+private:
+    MimeProvider m_provider;
+    std::function<void()> m_onCopy;
+};
+
+// The provenance fields of a transfer; the caller fills in kind, name and payload.
+TransferHeader provenanceHeader(const SourceInfo &source, const QDateTime &capturedAt)
+{
+    TransferHeader header;
+    header.sourceTitle = source.windowTitle;
+    header.sourceProcess = source.processName;
+    header.sourceUrl = source.url;
+    header.sourceUrlMethod = source.urlMethod;
+    header.capturedAt = capturedAt.toString(Qt::ISODateWithMs);
+    return header;
+}
+
+constexpr int kSendUrlWaitMs = 1500; // longest a send waits for the browser's address bar
+
+QString methodLabel(const QString &method)
+{
+    if (method == QLatin1String("cf_html"))
+        return QStringLiteral("拖曳資料中的 SourceURL");
+    if (method == QLatin1String("uia"))
+        return QStringLiteral("UI Automation 讀取網址列");
+    if (method == QLatin1String("link"))
+        return QStringLiteral("拖曳的連結本身");
+    return QStringLiteral("無（僅記錄視窗標題）");
+}
+
+QJsonObject contentToJson(const ExtractedContent &content)
+{
+    return QJsonObject{{QStringLiteral("kind"), content.kind},
+                       {QStringLiteral("text"), content.text.left(200)},
+                       {QStringLiteral("sourceUrl"), content.sourceUrl},
+                       {QStringLiteral("urlMethod"), content.urlMethod},
+                       {QStringLiteral("files"), QJsonArray::fromStringList(content.files)},
+                       {QStringLiteral("formats"), QJsonArray::fromStringList(content.formats)}};
+}
+
+} // namespace
+
+MainWindow::MainWindow(const AppOptions &options, QWidget *parent)
+    : QMainWindow(parent)
+    , m_options(options)
+{
+    setWindowTitle(tr("EdgeFlow 口袋"));
+    resize(1000, 640);
+
+    createActions();
+    createMenus();
+    createToolBar();
+    createCentralWidget();
+    createPeerDock();
+    createStatusBar();
+    createTray();
+
+    m_autosave.setSingleShot(true);
+    m_autosave.setInterval(400);
+    connect(&m_autosave, &QTimer::timeout, this, [this] {
+        QString error;
+        if (!m_store.save(pocketPath(), &error))
+            statusBar()->showMessage(error, 5000);
+    });
+    connect(&m_store, &PocketStore::changed, this, [this] {
+        refreshTree();
+        updateStatus();
+        m_autosave.start();
+    });
+    if (QFileInfo::exists(pocketPath())) {
+        QString error;
+        if (!m_store.load(pocketPath(), &error))
+            statusBar()->showMessage(error, 8000);
+    }
+
+    connect(&m_dragMonitor, &DragMonitor::draggingChanged, this, &MainWindow::setDragging);
+    connect(&m_dragMonitor, &DragMonitor::restingAtEdge, this, [this](ScreenEdge edge) {
+        if (edge == ScreenEdge::Left && m_actStrips->isChecked())
+            showPocket();
+    });
+    connect(qApp, &QGuiApplication::screenAdded, this, &MainWindow::rebuildStrips);
+    connect(qApp, &QGuiApplication::screenRemoved, this, &MainWindow::rebuildStrips);
+    setStripsEnabled(m_options.enableStrips);
+    m_dragMonitor.start();
+
+    if (m_options.enableNetwork)
+        startNetwork();
+    setupHotkey();
+
+    refreshTree();
+    refreshPeers();
+    updateStatus();
+
+    QJsonArray strips;
+    for (const EdgeStrip *strip : std::as_const(m_strips)) {
+        const QRect r = strip->nativeAnchor();
+        strips.append(QJsonObject{{QStringLiteral("edge"), strip->edge() == ScreenEdge::Left ? QStringLiteral("left") : QStringLiteral("right")},
+                                  {QStringLiteral("rect"), QJsonArray{r.x(), r.y(), r.width(), r.height()}}});
+    }
+    TestLog::write(QStringLiteral("started"), {{QStringLiteral("strips"), strips},
+                                              {QStringLiteral("tcpPort"), m_peers ? int(m_peers->tcpPort()) : 0}});
 }
 
 MainWindow::~MainWindow()
 {
-    delete ui;
+    qDeleteAll(m_strips);
 }
 
-void MainWindow::on_actionOpen_triggered()
+// ------------------------------------------------------------------ setup
+
+QIcon MainWindow::themedIcon(QIcon::ThemeIcon name, int fallback) const
 {
-    QString fileName = QFileDialog::getOpenFileName(
-        this, tr("Open Image"), QString(),
-        tr("Images (*.png *.jpg *.jpeg *.bmp)"));
-    if (fileName.isEmpty())
+    const QIcon icon = QIcon::fromTheme(name);
+    return icon.isNull() ? style()->standardIcon(QStyle::StandardPixmap(fallback)) : icon;
+}
+
+void MainWindow::createActions()
+{
+    m_actOpen = new QAction(themedIcon(QIcon::ThemeIcon::DocumentOpen, QStyle::SP_DialogOpenButton), tr("開啟口袋檔(&O)…"), this);
+    m_actOpen->setShortcut(QKeySequence::Open);
+    m_actOpen->setStatusTip(tr("開啟之前另存的口袋檔"));
+    connect(m_actOpen, &QAction::triggered, this, &MainWindow::openPocketFile);
+
+    m_actSaveAs = new QAction(themedIcon(QIcon::ThemeIcon::DocumentSaveAs, QStyle::SP_DialogSaveButton), tr("另存口袋檔(&S)…"), this);
+    m_actSaveAs->setShortcut(QKeySequence::Save);
+    m_actSaveAs->setStatusTip(tr("口袋會自動儲存；這裡可另存一份副本"));
+    connect(m_actSaveAs, &QAction::triggered, this, &MainWindow::savePocketFileAs);
+
+    m_actExport = new QAction(themedIcon(QIcon::ThemeIcon::DocumentSend, QStyle::SP_FileDialogDetailedView), tr("匯出 Markdown(&E)…"), this);
+    m_actExport->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_E));
+    m_actExport->setStatusTip(tr("依出處分組，匯出附來源連結的 Markdown 筆記"));
+    connect(m_actExport, &QAction::triggered, this, &MainWindow::exportMarkdown);
+
+    m_actQuit = new QAction(themedIcon(QIcon::ThemeIcon::ApplicationExit, QStyle::SP_DialogCloseButton), tr("離開(&X)"), this);
+    m_actQuit->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Q));
+    m_actQuit->setStatusTip(tr("關閉 EdgeFlow 與邊緣感應條"));
+    connect(m_actQuit, &QAction::triggered, this, &MainWindow::quit);
+
+    m_actDelete = new QAction(themedIcon(QIcon::ThemeIcon::EditDelete, QStyle::SP_TrashIcon), tr("刪除片段(&D)"), this);
+    m_actDelete->setShortcut(QKeySequence::Delete);
+    m_actDelete->setStatusTip(tr("從口袋刪除選取的片段"));
+    connect(m_actDelete, &QAction::triggered, this, &MainWindow::deleteSelected);
+
+    m_actClear = new QAction(themedIcon(QIcon::ThemeIcon::EditClear, QStyle::SP_DialogResetButton), tr("清空口袋"), this);
+    m_actClear->setStatusTip(tr("刪除口袋中的所有片段"));
+    connect(m_actClear, &QAction::triggered, this, &MainWindow::clearPocket);
+
+    m_actSend = new QAction(themedIcon(QIcon::ThemeIcon::NetworkWireless, QStyle::SP_ArrowRight), tr("傳送到裝置(&T)"), this);
+    m_actSend->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_T));
+    m_actSend->setStatusTip(tr("把選取的片段傳到右側清單選取的裝置"));
+    connect(m_actSend, &QAction::triggered, this, &MainWindow::sendSelected);
+
+    m_actSendClipboard = new QAction(themedIcon(QIcon::ThemeIcon::EditPaste, QStyle::SP_DialogApplyButton), tr("傳送剪貼簿(&C)"), this);
+    m_actSendClipboard->setShortcut(QKeySequence(m_options.hotkey));
+    m_actSendClipboard->setStatusTip(tr("把剪貼簿裡的截圖、文字或檔案傳到選取的裝置；在任何程式中按 %1 也可以")
+                                         .arg(QKeySequence(m_options.hotkey).toString(QKeySequence::NativeText)));
+    connect(m_actSendClipboard, &QAction::triggered, this, &MainWindow::sendClipboard);
+
+    m_actCopy = new QAction(themedIcon(QIcon::ThemeIcon::EditCopy, QStyle::SP_FileDialogContentsView), tr("複製(&C)"), this);
+    m_actCopy->setShortcut(QKeySequence::Copy);
+    // Shown in the menu only: the snippet list handles Ctrl+C itself, and the preview
+    // pane keeps Ctrl+C for copying selected text, so this must not be window-wide.
+    m_actCopy->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+    m_actCopy->setStatusTip(tr("把選取的片段放回剪貼簿，到 Word、PPT 按 Ctrl+V 貼上（也可以連點兩下）"));
+    connect(m_actCopy, &QAction::triggered, this, &MainWindow::copySelected);
+
+    m_actCaptureClipboard = new QAction(themedIcon(QIcon::ThemeIcon::ListAdd, QStyle::SP_FileDialogNewFolder), tr("剪貼簿收進口袋(&P)"), this);
+    m_actCaptureClipboard->setShortcut(QKeySequence(m_options.pocketHotkey));
+    m_actCaptureClipboard->setStatusTip(tr("把剪貼簿裡的文字或截圖連同出處收進口袋；在任何程式中按 %1 也可以")
+                                            .arg(QKeySequence(m_options.pocketHotkey).toString(QKeySequence::NativeText)));
+    connect(m_actCaptureClipboard, &QAction::triggered, this, &MainWindow::captureClipboard);
+
+    m_actRefreshPeers = new QAction(themedIcon(QIcon::ThemeIcon::ViewRefresh, QStyle::SP_BrowserReload), tr("重新搜尋裝置"), this);
+    m_actRefreshPeers->setShortcut(QKeySequence::Refresh);
+    m_actRefreshPeers->setStatusTip(tr("重新整理區網內的 EdgeFlow 裝置"));
+    connect(m_actRefreshPeers, &QAction::triggered, this, &MainWindow::refreshPeers);
+
+    m_actStrips = new QAction(themedIcon(QIcon::ThemeIcon::ViewFullscreen, QStyle::SP_TitleBarMaxButton), tr("邊緣感應條(&B)"), this);
+    m_actStrips->setCheckable(true);
+    m_actStrips->setChecked(m_options.enableStrips);
+    m_actStrips->setStatusTip(tr("開啟或關閉螢幕左右邊緣的感應條"));
+    connect(m_actStrips, &QAction::toggled, this, &MainWindow::setStripsEnabled);
+
+    m_actAbout = new QAction(themedIcon(QIcon::ThemeIcon::HelpAbout, QStyle::SP_MessageBoxInformation), tr("關於 EdgeFlow"), this);
+    connect(m_actAbout, &QAction::triggered, this, &MainWindow::about);
+}
+
+void MainWindow::createMenus()
+{
+    QMenu *file = menuBar()->addMenu(tr("檔案(&F)"));
+    file->addAction(m_actOpen);
+    file->addAction(m_actSaveAs);
+    file->addAction(m_actExport);
+    file->addSeparator();
+    file->addAction(m_actQuit);
+
+    QMenu *edit = menuBar()->addMenu(tr("編輯(&E)"));
+    edit->addAction(m_actCopy);
+    edit->addAction(m_actCaptureClipboard);
+    edit->addSeparator();
+    edit->addAction(m_actDelete);
+    edit->addAction(m_actClear);
+
+    QMenu *transfer = menuBar()->addMenu(tr("傳送(&T)"));
+    transfer->addAction(m_actSendClipboard);
+    transfer->addAction(m_actSend);
+    transfer->addAction(m_actRefreshPeers);
+
+    m_viewMenu = menuBar()->addMenu(tr("檢視(&V)"));
+    m_viewMenu->addAction(m_actStrips);
+
+    QMenu *help = menuBar()->addMenu(tr("說明(&H)"));
+    help->addAction(m_actAbout);
+}
+
+void MainWindow::createToolBar()
+{
+    QToolBar *bar = addToolBar(tr("常用"));
+    bar->setObjectName(QStringLiteral("mainToolBar"));
+    bar->addAction(m_actOpen);
+    bar->addAction(m_actSaveAs);
+    bar->addAction(m_actExport);
+    bar->addSeparator();
+    bar->addAction(m_actCaptureClipboard);
+    bar->addAction(m_actDelete);
+    bar->addSeparator();
+    bar->addAction(m_actSendClipboard);
+    bar->addAction(m_actSend);
+    bar->addAction(m_actRefreshPeers);
+    bar->addSeparator();
+    bar->addAction(m_actStrips);
+}
+
+void MainWindow::createCentralWidget()
+{
+    auto *splitter = new QSplitter(this);
+    m_tree = new PocketTree([this](const QString &id) -> QMimeData * {
+        const PocketItem *item = m_store.find(id);
+        TestLog::write(QStringLiteral("pocket_drag_start"), {{QStringLiteral("kind"), item ? item->kind : QString()}});
+        return item ? createMimeData(*item, MimePurpose::Drag) : nullptr;
+    }, splitter);
+    m_tree->setHeaderLabels({tr("片段（依出處分組）"), tr("時間")});
+    m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    m_tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    // Ctrl+click / Shift+click / Ctrl+A select several snippets, e.g. to delete them at once.
+    m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    const auto selectionChanged = [this] {
+        refreshPreview();
+        updateStatus();
+    };
+    connect(m_tree, &QTreeWidget::currentItemChanged, this, selectionChanged);
+    connect(m_tree, &QTreeWidget::itemSelectionChanged, this, selectionChanged);
+
+    // Copy a snippet back to the clipboard: Ctrl+C while the list has focus (the preview
+    // keeps its own Ctrl+C for selected text), a double-click, or the right-click menu.
+    static_cast<PocketTree *>(m_tree)->setCopyHandler([this] { copySelected(); });
+    connect(m_tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *item) {
+        if (!item->data(0, kIdRole).toString().isEmpty())
+            copySelected();
+    });
+    m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_tree, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
+        QTreeWidgetItem *item = m_tree->itemAt(pos);
+        if (!item)
+            return;
+        if (item->data(0, kIdRole).toString().isEmpty()) {
+            // A source group header: select the whole group.
+            m_tree->clearSelection();
+            for (int c = 0; c < item->childCount(); ++c)
+                item->child(c)->setSelected(true);
+        } else if (!item->isSelected()) {
+            m_tree->setCurrentItem(item); // keep an existing multi-selection when right-clicking inside it
+        }
+        QMenu menu(this);
+        menu.addAction(m_actCopy);
+        menu.addAction(m_actSend);
+        menu.addSeparator();
+        menu.addAction(m_actDelete);
+        menu.exec(m_tree->viewport()->mapToGlobal(pos));
+    });
+
+    m_preview = new QTextBrowser(splitter);
+    m_preview->setOpenExternalLinks(true);
+    splitter->addWidget(m_tree);
+    splitter->addWidget(m_preview);
+    splitter->setStretchFactor(0, 3);
+    splitter->setStretchFactor(1, 4);
+    setCentralWidget(splitter);
+}
+
+void MainWindow::createPeerDock()
+{
+    auto *dock = new QDockWidget(tr("區網裝置"), this);
+    dock->setObjectName(QStringLiteral("peerDock"));
+    auto *panel = new QWidget(dock);
+    auto *layout = new QVBoxLayout(panel);
+    m_localDevice = new QLabel(panel);
+    m_localDevice->setWordWrap(true);
+    m_peerList = new QListWidget(panel);
+    layout->addWidget(m_localDevice);
+    layout->addWidget(m_peerList);
+    dock->setWidget(panel);
+    addDockWidget(Qt::RightDockWidgetArea, dock);
+    m_viewMenu->addAction(dock->toggleViewAction());
+    connect(m_peerList, &QListWidget::currentRowChanged, this, [this] {
+        for (EdgeStrip *strip : std::as_const(m_strips))
+            strip->setTargetLabel(targetPeerName());
+    });
+}
+
+void MainWindow::createStatusBar()
+{
+    m_stripStatus = new QLabel(this);
+    m_peerStatus = new QLabel(this);
+    m_itemStatus = new QLabel(this);
+    statusBar()->addPermanentWidget(m_stripStatus);
+    statusBar()->addPermanentWidget(m_peerStatus);
+    statusBar()->addPermanentWidget(m_itemStatus);
+}
+
+void MainWindow::createTray()
+{
+    setWindowIcon(themedIcon(QIcon::ThemeIcon::DocumentOpenRecent, QStyle::SP_DirIcon));
+    if (!QSystemTrayIcon::isSystemTrayAvailable())
         return;
-    statusBar()->showMessage(tr("Open: %1").arg(fileName));
+    m_tray = new QSystemTrayIcon(windowIcon(), this);
+    m_tray->setToolTip(tr("EdgeFlow：把東西拖到螢幕左邊收進口袋，停在右邊傳到其他電腦"));
+    auto *menu = new QMenu(this);
+    menu->addAction(tr("開啟口袋"), this, &MainWindow::showPocket);
+    menu->addAction(m_actCaptureClipboard);
+    menu->addAction(m_actSendClipboard);
+    menu->addAction(m_actStrips);
+    menu->addSeparator();
+    menu->addAction(m_actQuit);
+    m_tray->setContextMenu(menu);
+    connect(m_tray, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger)
+            showPocket();
+    });
+    m_tray->show();
+    QApplication::setQuitOnLastWindowClosed(false);
 }
 
-void MainWindow::on_actionSave_triggered()
+void MainWindow::startNetwork()
 {
-    statusBar()->showMessage(tr("Save triggered"), 3000);
+    PeerServiceOptions options;
+    options.deviceName = m_options.deviceName;
+    options.bindAddress = m_options.loopbackOnly ? QHostAddress(QHostAddress::LocalHost) : QHostAddress(QHostAddress::AnyIPv4);
+    options.discoveryPort = m_options.discoveryPort;
+    options.tcpPort = m_options.tcpPort;
+    options.discoveryTargets = m_options.discoveryTargets;
+    options.receiveDir = receiveDir();
+    m_peers = new PeerService(options, this);
+    connect(m_peers, &PeerService::peersChanged, this, &MainWindow::refreshPeers);
+    connect(m_peers, &PeerService::itemReceived, this, &MainWindow::onItemReceived);
+    connect(m_peers, &PeerService::sendFinished, this, &MainWindow::onSendFinished);
+
+    QString error;
+    if (!m_peers->start(&error)) {
+        statusBar()->showMessage(error, 10000);
+        TestLog::write(QStringLiteral("net_error"), {{QStringLiteral("error"), error}});
+        m_localDevice->setText(tr("區網傳送無法啟動：%1").arg(error));
+        return;
+    }
+    const QStringList addresses = m_options.loopbackOnly ? QStringList{QStringLiteral("127.0.0.1")}
+                                                         : PeerService::localIPv4Addresses();
+    m_localDevice->setText(tr("本機：%1（IP %2，TCP %3）")
+                               .arg(m_peers->deviceName(),
+                                    addresses.isEmpty() ? tr("沒有可用的網路") : addresses.join(QStringLiteral("、")))
+                               .arg(m_peers->tcpPort()));
+    TestLog::write(QStringLiteral("net_started"), {{QStringLiteral("addresses"), QJsonArray::fromStringList(addresses)},
+                                                   {QStringLiteral("tcpPort"), int(m_peers->tcpPort())}});
+}
+
+void MainWindow::setupHotkey()
+{
+    if (!m_options.enableHotkey)
+        return;
+
+    QStringList lines;
+    bool allOk = true;
+    const auto registerHotkey = [&](GlobalHotkey *&hotkey, const QString &keysText, void (MainWindow::*slot)(),
+                                    const QString &name, const QString &purpose) {
+        hotkey = new GlobalHotkey(this);
+        connect(hotkey, &GlobalHotkey::activated, this, slot);
+        const QKeySequence sequence(keysText);
+        const bool ok = hotkey->setShortcut(sequence);
+        const QString keys = sequence.toString(QKeySequence::NativeText);
+        TestLog::write(QStringLiteral("hotkey"), {{QStringLiteral("name"), name},
+                                                  {QStringLiteral("ok"), ok},
+                                                  {QStringLiteral("keys"), keys},
+                                                  {QStringLiteral("error"), hotkey->errorString()}});
+        lines.append(ok ? tr("%1：%2").arg(keys, purpose)
+                        : tr("%1 無法使用（%2），請改用工具列按鈕").arg(keys, hotkey->errorString()));
+        allOk = allOk && ok;
+    };
+    registerHotkey(m_hotkey, m_options.hotkey, &MainWindow::sendClipboard, QStringLiteral("send"), tr("傳送剪貼簿"));
+    registerHotkey(m_pocketHotkey, m_options.pocketHotkey, &MainWindow::captureClipboard, QStringLiteral("pocket"),
+                   tr("剪貼簿收進口袋"));
+
+    const QString text = lines.join(QLatin1Char('\n'));
+    m_localDevice->setText(m_localDevice->text().isEmpty() ? text : m_localDevice->text() + QLatin1Char('\n') + text);
+    if (!allOk)
+        statusBar()->showMessage(tr("部分快捷鍵已被其他程式使用，請改用工具列按鈕"), 10000);
+}
+
+void MainWindow::rebuildStrips()
+{
+    qDeleteAll(m_strips);
+    m_strips.clear();
+    if (!m_actStrips->isChecked()) {
+        m_dragMonitor.setRestZones({});
+        updateStatus();
+        return;
+    }
+
+    QList<QPair<ScreenEdge, QRect>> restZones;
+    const QList<EdgePlacement> placements = computeEdgePlacements(kStripThickness, kMinEdgeLength);
+    for (const EdgePlacement &placement : placements) {
+        auto *strip = new EdgeStrip(placement.edge, placement.nativeRect, placement.logicalRect, placement.devicePixelRatio);
+        strip->setDwellMs(placement.edge == ScreenEdge::Right ? m_options.portalDwellMs : 0);
+        strip->setTargetLabel(targetPeerName());
+        connect(strip, &EdgeStrip::contentDropped, this, &MainWindow::onContentDropped);
+        connect(strip, &EdgeStrip::dropRejected, this, [this](ScreenEdge, int heldMs) {
+            statusBar()->showMessage(tr("停留時間不足（%1 ms），未傳送").arg(heldMs), 4000);
+            TestLog::write(QStringLiteral("drop_rejected"), {{QStringLiteral("heldMs"), heldMs}});
+        });
+        strip->show();
+        m_strips.append(strip);
+        if (placement.edge == ScreenEdge::Left)
+            restZones.append({placement.edge, placement.nativeRect});
+    }
+    m_dragMonitor.setRestZones(restZones);
+    updateStatus();
+}
+
+void MainWindow::setStripsEnabled(bool enabled)
+{
+    if (m_actStrips->isChecked() != enabled)
+        m_actStrips->setChecked(enabled); // re-enters through toggled()
+    else
+        rebuildStrips();
+}
+
+void MainWindow::setDragging(bool dragging)
+{
+    for (EdgeStrip *strip : std::as_const(m_strips))
+        strip->setDragActive(dragging);
+    TestLog::write(QStringLiteral("drag_active"), {{QStringLiteral("active"), dragging}});
+    updateStatus();
+}
+
+// ------------------------------------------------------------------ capture and transfer
+
+void MainWindow::onContentDropped(ScreenEdge edge, const ExtractedContent &content, const ForegroundInfo &source)
+{
+    const bool fromSelf = source.processId == quint32(QCoreApplication::applicationPid());
+    QJsonObject log = contentToJson(content);
+    log.insert(QStringLiteral("edge"), edge == ScreenEdge::Left ? QStringLiteral("left") : QStringLiteral("right"));
+    log.insert(QStringLiteral("foregroundTitle"), source.title);
+    log.insert(QStringLiteral("foregroundProcess"), source.processName);
+    log.insert(QStringLiteral("foregroundIsSelf"), fromSelf);
+    TestLog::write(QStringLiteral("drop"), log);
+
+    if (content.isEmpty()) {
+        statusBar()->showMessage(tr("拖進來的內容無法辨識"), 4000);
+        return;
+    }
+    if (edge == ScreenEdge::Right) {
+        sendCaptured(content, source);
+        return;
+    }
+    if (fromSelf) {
+        statusBar()->showMessage(tr("這個片段已經在口袋裡了"), 3000);
+        return;
+    }
+    addToPocket(content, source);
+}
+
+QString MainWindow::addToPocket(const ExtractedContent &content, const ForegroundInfo &source)
+{
+    PocketItem item;
+    item.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    item.capturedAt = QDateTime::currentDateTime();
+    item.kind = content.kind;
+    item.text = content.text;
+    item.html = content.html;
+    item.files = content.files;
+    item.source.windowTitle = source.title;
+    item.source.processName = source.processName;
+    item.source.url = content.sourceUrl;
+    item.source.urlMethod = content.urlMethod;
+
+    if (content.kind == QLatin1String("image")) {
+        QDir().mkpath(imageDir());
+        item.imagePath = QDir(imageDir()).filePath(item.id + QStringLiteral(".png"));
+        if (!content.image.save(item.imagePath)) {
+            notify(tr("無法收進口袋"), tr("圖片無法儲存到 %1").arg(QDir::toNativeSeparators(item.imagePath)));
+            return QString();
+        }
+    }
+
+    m_dropFormats.insert(item.id, content.formats);
+    m_store.add(item);
+    selectItem(item.id);
+    statusBar()->showMessage(tr("已收進口袋：%1").arg(item.summary(30)), 4000);
+
+    if (item.source.url.isEmpty() && isKnownBrowser(source.processName))
+        resolveUrlWithUiAutomation(item.id, source.hwnd);
+    return item.id;
+}
+
+void MainWindow::captureClipboard()
+{
+    // The window in front is the document the user is reading: after Win+Shift+S
+    // Windows hands the focus back to it. Pressed inside EdgeFlow itself, there is
+    // no meaningful source window, so the item is labelled as coming from the clipboard.
+    const ForegroundInfo source = clipboardSourceWindow();
+
+    const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
+    const ExtractedContent content = mime ? extractContent(*mime) : ExtractedContent();
+    QJsonObject log = contentToJson(content);
+    log.insert(QStringLiteral("sourceTitle"), source.title);
+    log.insert(QStringLiteral("sourceProcess"), source.processName);
+    TestLog::write(QStringLiteral("pocket_capture"), log);
+
+    const QString keys = QKeySequence(m_options.pocketHotkey).toString(QKeySequence::NativeText);
+    if (content.isEmpty()) {
+        notify(tr("剪貼簿是空的"), tr("先複製文字或截圖（Win+Shift+S），再按 %1").arg(keys));
+        return;
+    }
+    if (m_store.find(content.pocketItemId)) {
+        notify(tr("已經在口袋裡了"), tr("剪貼簿裡是從口袋複製出來的片段"));
+        return;
+    }
+    const QString id = addToPocket(content, source);
+    if (const PocketItem *item = id.isEmpty() ? nullptr : m_store.find(id))
+        notify(tr("已收進口袋"), tr("%1（出處：%2）").arg(item->summary(30), source.title));
+}
+
+void MainWindow::resolveUrlWithUiAutomation(const QString &itemId, quintptr hwnd)
+{
+    readBrowserUrl(hwnd, 0, [this, itemId](const QString &url) {
+        const PocketItem *item = m_store.find(itemId);
+        if (!item || url.isEmpty())
+            return;
+        SourceInfo source = item->source;
+        source.url = url;
+        source.urlMethod = QStringLiteral("uia");
+        m_store.updateSource(itemId, source);
+    });
+}
+
+void MainWindow::readBrowserUrl(quintptr hwnd, int timeoutMs, std::function<void(const QString &)> done)
+{
+    auto answered = std::make_shared<bool>(false);
+    const auto answer = [answered, done](const QString &url) {
+        if (*answered)
+            return;
+        *answered = true;
+        done(url);
+    };
+    auto *watcher = new QFutureWatcher<UiaReadResult>(this);
+    connect(watcher, &QFutureWatcherBase::finished, this, [watcher, answer] {
+        const UiaReadResult result = watcher->result();
+        watcher->deleteLater();
+        const QString url = normalizeAddressBarText(result.value);
+        TestLog::write(QStringLiteral("uia_url"), {{QStringLiteral("ok"), !url.isEmpty()},
+                                                   {QStringLiteral("elapsedMs"), result.elapsedMs},
+                                                   {QStringLiteral("error"), result.error}});
+        answer(url);
+    });
+    if (timeoutMs > 0)
+        QTimer::singleShot(timeoutMs, this, [answer] { answer(QString()); });
+    watcher->setFuture(QtConcurrent::run(readFirstEditValue, hwnd));
+}
+
+// The window the user was working in when pressing a clipboard hotkey. When that is
+// EdgeFlow itself (toolbar button), there is no better provenance than "clipboard".
+ForegroundInfo MainWindow::clipboardSourceWindow() const
+{
+    ForegroundInfo window = queryForegroundWindow();
+    if (window.processId == quint32(QCoreApplication::applicationPid()) || window.title.isEmpty()) {
+        window = ForegroundInfo();
+        window.title = tr("剪貼簿");
+    }
+    return window;
+}
+
+void MainWindow::sendClipboard()
+{
+    const ForegroundInfo window = clipboardSourceWindow();
+    const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
+    const ExtractedContent content = mime ? extractContent(*mime) : ExtractedContent();
+    TestLog::write(QStringLiteral("clipboard_send"), contentToJson(content));
+    if (content.isEmpty()) {
+        notify(tr("剪貼簿是空的"), tr("先截圖（Win+Shift+S）或複製文字、檔案，再傳送"));
+        return;
+    }
+    sendCaptured(content, window);
+}
+
+void MainWindow::sendCaptured(const ExtractedContent &content, const ForegroundInfo &window)
+{
+    if (const PocketItem *item = content.pocketItemId.isEmpty() ? nullptr : m_store.find(content.pocketItemId)) {
+        sendItem(*item); // dragged or copied out of the pocket: keep where it originally came from
+        return;
+    }
+    SourceInfo source;
+    source.windowTitle = window.title;
+    source.processName = window.processName;
+    source.url = content.sourceUrl;
+    source.urlMethod = content.urlMethod;
+    const QDateTime capturedAt = QDateTime::currentDateTime();
+    if (!source.url.isEmpty() || !isKnownBrowser(window.processName)) {
+        sendContent(content, source, capturedAt);
+        return;
+    }
+    // A browser gave no page URL (a screenshot, for example): read the address bar, but don't hold the send up.
+    readBrowserUrl(window.hwnd, kSendUrlWaitMs, [this, content, source, capturedAt](const QString &url) mutable {
+        if (!url.isEmpty()) {
+            source.url = url;
+            source.urlMethod = QStringLiteral("uia");
+        }
+        sendContent(content, source, capturedAt);
+    });
+}
+
+void MainWindow::sendItem(const PocketItem &item)
+{
+    ExtractedContent content;
+    content.kind = item.kind;
+    content.text = item.text;
+    content.files = item.files;
+    if (item.kind == QLatin1String("image"))
+        content.image = QImage(item.imagePath);
+    sendContent(content, item.source, item.capturedAt);
+}
+
+// Status bar message; also a tray notification when the user is working in another app.
+void MainWindow::notify(const QString &title, const QString &text)
+{
+    statusBar()->showMessage(text, 6000);
+    if (m_tray && !isActiveWindow())
+        m_tray->showMessage(title, text, QSystemTrayIcon::Information, 4000);
+}
+
+void MainWindow::sendContent(const ExtractedContent &content, const SourceInfo &source, const QDateTime &capturedAt)
+{
+    const QString peerId = targetPeerId();
+    if (!m_peers || peerId.isEmpty()) {
+        notify(tr("無法傳送"), tr("找不到可傳送的裝置：請在另一台電腦開啟 EdgeFlow"));
+        TestLog::write(QStringLiteral("portal_no_peer"), contentToJson(content));
+        return;
+    }
+
+    QStringList ids;
+    if (content.kind == QLatin1String("files")) {
+        for (const QString &file : content.files) {
+            const QString id = m_peers->sendFile(peerId, file, provenanceHeader(source, capturedAt));
+            m_pendingSends.insert(id, QFileInfo(file).fileName());
+            ids.append(id);
+        }
+    } else if (content.kind == QLatin1String("image")) {
+        QByteArray png;
+        QBuffer buffer(&png);
+        buffer.open(QIODevice::WriteOnly);
+        content.image.save(&buffer, "PNG");
+        TransferHeader header = provenanceHeader(source, capturedAt);
+        header.kind = QStringLiteral("image");
+        header.name = QStringLiteral("截圖_%1.png").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss")));
+        header.mime = QStringLiteral("image/png");
+        const QString id = m_peers->send(peerId, header, png);
+        m_pendingSends.insert(id, header.name);
+        ids.append(id);
+    } else {
+        TransferHeader header = provenanceHeader(source, capturedAt);
+        header.kind = QStringLiteral("text");
+        header.mime = QStringLiteral("text/plain");
+        const QString id = m_peers->send(peerId, header, content.text.toUtf8());
+        m_pendingSends.insert(id, tr("文字（%1 字）").arg(content.text.size()));
+        ids.append(id);
+    }
+    statusBar()->showMessage(tr("傳送到 %1…").arg(targetPeerName()));
+    TestLog::write(QStringLiteral("send_started"), {{QStringLiteral("peer"), targetPeerName()},
+                                                    {QStringLiteral("transfers"), QJsonArray::fromStringList(ids)}});
+}
+
+void MainWindow::onSendFinished(const QString &transferId, bool ok, qint64 bytes, qint64 elapsedMs, const QString &error)
+{
+    const QString what = m_pendingSends.take(transferId);
+    const QString message = ok ? tr("已傳送 %1（%2 KB，%3 ms）").arg(what).arg(bytes / 1024).arg(elapsedMs)
+                               : tr("傳送 %1 失敗：%2").arg(what, error);
+    notify(ok ? tr("已傳送") : tr("傳送失敗"), message);
+    TestLog::write(QStringLiteral("send_result"), {{QStringLiteral("ok"), ok},
+                                                   {QStringLiteral("bytes"), double(bytes)},
+                                                   {QStringLiteral("elapsedMs"), double(elapsedMs)},
+                                                   {QStringLiteral("error"), error}});
+}
+
+void MainWindow::onItemReceived(const ReceivedItem &received)
+{
+    const TransferHeader &header = received.header;
+    const bool hasSource = !header.sourceTitle.isEmpty() || !header.sourceUrl.isEmpty();
+    TestLog::write(QStringLiteral("received"), {{QStringLiteral("kind"), header.kind},
+                                                {QStringLiteral("bytes"), double(header.size)},
+                                                {QStringLiteral("from"), header.senderName},
+                                                {QStringLiteral("hasSource"), hasSource},
+                                                {QStringLiteral("integrityOk"), received.integrityOk}});
+
+    PocketItem item;
+    item.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    item.capturedAt = QDateTime::fromString(header.capturedAt, Qt::ISODateWithMs);
+    if (!item.capturedAt.isValid())
+        item.capturedAt = QDateTime::currentDateTime();
+    item.receivedFrom = header.senderName;
+    if (hasSource) {
+        item.source.windowTitle = header.sourceTitle;
+        item.source.processName = header.sourceProcess;
+        item.source.url = header.sourceUrl;
+        item.source.urlMethod = header.sourceUrlMethod;
+    } else { // sent by an older EdgeFlow: only the sender is known
+        item.source.windowTitle = tr("來自 %1").arg(header.senderName);
+        item.source.processName = QStringLiteral("EdgeFlow");
+    }
+    QString notice;
+    QString clipboardFormat = QStringLiteral("none");
+    if (header.kind == QLatin1String("text")) {
+        item.kind = QStringLiteral("text");
+        item.text = QString::fromUtf8(received.data);
+        notice = tr("文字已放進剪貼簿");
+        if (m_options.touchClipboard) {
+            QGuiApplication::clipboard()->setText(item.text);
+            clipboardFormat = QStringLiteral("text");
+        }
+    } else if (header.kind == QLatin1String("image") || isImageFile(received.filePath)) {
+        // Screenshots and picture files both land on the clipboard as an image, so
+        // Ctrl+V pastes a picture into LINE, Word or Paint. The file is kept as well.
+        const QImage image(received.filePath);
+        if (!image.isNull()) {
+            item.kind = QStringLiteral("image");
+            item.imagePath = received.filePath;
+            notice = tr("圖片已放進剪貼簿，按 Ctrl+V 即可貼上");
+            if (m_options.touchClipboard) {
+                QGuiApplication::clipboard()->setImage(image);
+                clipboardFormat = QStringLiteral("image");
+            }
+        } else {
+            item.kind = QStringLiteral("files");
+            item.files = {received.filePath};
+            notice = tr("檔案已存到 %1").arg(QDir::toNativeSeparators(receiveDir()));
+        }
+    } else {
+        item.kind = QStringLiteral("files");
+        item.files = {received.filePath};
+        notice = tr("檔案已存到 %1，並可直接貼上").arg(QDir::toNativeSeparators(receiveDir()));
+        if (m_options.touchClipboard) {
+            auto *mime = new QMimeData;
+            mime->setUrls({QUrl::fromLocalFile(received.filePath)});
+            QGuiApplication::clipboard()->setMimeData(mime);
+            clipboardFormat = QStringLiteral("files");
+        }
+    }
+    TestLog::write(QStringLiteral("clipboard_written"), {{QStringLiteral("format"), clipboardFormat}});
+    m_store.add(item);
+    if (m_tray)
+        m_tray->showMessage(tr("收到來自 %1 的內容").arg(header.senderName), notice, QSystemTrayIcon::Information, 4000);
+    statusBar()->showMessage(tr("收到來自 %1 的內容：%2").arg(header.senderName, notice), 6000);
+}
+
+// ------------------------------------------------------------------ views
+
+void MainWindow::refreshTree()
+{
+    const QStringList selectedIds = selectedItemIds();
+    const QTreeWidgetItem *previous = m_tree->currentItem();
+    const QString currentId = previous ? previous->data(0, kIdRole).toString() : QString();
+    m_tree->clear();
+    QHash<QString, QTreeWidgetItem *> groups;
+    QTreeWidgetItem *current = nullptr;
+    for (const PocketItem &item : m_store.items()) {
+        QTreeWidgetItem *group = groups.value(item.groupKey());
+        if (!group) {
+            group = new QTreeWidgetItem(m_tree, {item.groupTitle()});
+            group->setToolTip(0, item.source.url.isEmpty() ? item.source.processName : item.source.url);
+            QFont bold = group->font(0);
+            bold.setBold(true);
+            group->setFont(0, bold);
+            // Headers are not selectable, so a Shift+click range never pulls in a whole group.
+            group->setFlags(group->flags() & ~(Qt::ItemIsDragEnabled | Qt::ItemIsSelectable));
+            groups.insert(item.groupKey(), group);
+        }
+        auto *child = new QTreeWidgetItem(group, {item.summary(), item.capturedAt.toString(QStringLiteral("HH:mm:ss"))});
+        child->setData(0, kIdRole, item.id);
+        if (selectedIds.contains(item.id))
+            child->setSelected(true);
+        if (item.id == currentId)
+            current = child;
+    }
+    m_tree->expandAll();
+    if (current)
+        m_tree->setCurrentItem(current, 0, QItemSelectionModel::NoUpdate);
+    refreshPreview();
+}
+
+void MainWindow::refreshPreview()
+{
+    const QStringList ids = selectedItemIds();
+    if (ids.size() > 1) {
+        showSelectionSummary(ids);
+        return;
+    }
+    const QTreeWidgetItem *current = m_tree->currentItem();
+    showItem(ids.size() == 1 ? ids.first() : current ? current->data(0, kIdRole).toString() : QString());
+}
+
+void MainWindow::showSelectionSummary(const QStringList &ids)
+{
+    constexpr int kMaxListed = 50;
+    QString html = tr("<h3>已選取 %1 個片段</h3>"
+                      "<p>按 <b>Delete</b> 一次刪除。複製與傳送一次只能選一個片段。</p><ol>")
+                       .arg(ids.size());
+    for (qsizetype i = 0; i < ids.size() && i < kMaxListed; ++i) {
+        const PocketItem *item = m_store.find(ids.at(i));
+        if (!item)
+            continue;
+        html += QStringLiteral("<li>%1 <span style=\"color:gray\">— %2，%3</span></li>")
+                    .arg(item->summary(40).toHtmlEscaped(), item->groupTitle().toHtmlEscaped(),
+                         item->capturedAt.toString(QStringLiteral("MM-dd HH:mm")));
+    }
+    html += QStringLiteral("</ol>");
+    if (ids.size() > kMaxListed)
+        html += tr("<p>……另外 %1 個</p>").arg(ids.size() - kMaxListed);
+    m_preview->setHtml(html);
+}
+
+void MainWindow::showItem(const QString &id)
+{
+    const PocketItem *item = id.isEmpty() ? nullptr : m_store.find(id);
+    if (!item) {
+        m_preview->setHtml(tr("<h3>EdgeFlow 口袋</h3>"
+                              "<p>把網頁文字、圖片或檔案<b>拖到螢幕最左邊放開</b>，就會連同出處收進這裡。</p>"
+                              "<p>拖曳時<b>停在螢幕最右邊 0.3 秒</b>再放開，會傳到右側清單選取的電腦。</p>"
+                              "<p>PDF 文字或截圖：複製或按 Win+Shift+S 後，按 <b>Ctrl+Alt+X</b> 收進口袋。</p>"
+                              "<p>在左邊清單選一筆按 <b>Ctrl+C</b>（或連點兩下），就能到 Word、PPT 按 Ctrl+V 貼上。</p>"
+                              "<p>按住 Ctrl 或 Shift 點選（或 Ctrl+A 全選）可一次選取多筆，按 <b>Delete</b> 一起刪除；在出處標題按右鍵可選取整組。</p>"
+                              "<p>滑鼠停在螢幕左邊緣 0.6 秒可叫出這個視窗。</p>"));
+        return;
+    }
+
+    QString html;
+    if (item->kind == QLatin1String("image")) {
+        html += QStringLiteral("<p><img src=\"%1\" width=\"420\"></p>").arg(QUrl::fromLocalFile(item->imagePath).toString());
+    } else if (item->kind == QLatin1String("files")) {
+        html += QStringLiteral("<ul>");
+        for (const QString &file : item->files)
+            html += QStringLiteral("<li><code>%1</code></li>").arg(QDir::toNativeSeparators(file).toHtmlEscaped());
+        html += QStringLiteral("</ul>");
+    } else {
+        html += QStringLiteral("<p>%1</p>").arg(item->text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
+    }
+
+    const QString url = item->source.url.isEmpty()
+                            ? tr("（無）")
+                            : QStringLiteral("<a href=\"%1\">%2</a>").arg(item->source.url.toHtmlEscaped(), item->source.url.toHtmlEscaped());
+    html += tr("<h4>出處</h4><table cellpadding=\"3\">"
+               "<tr><td><b>視窗</b></td><td>%1</td></tr>"
+               "<tr><td><b>程式</b></td><td>%2</td></tr>"
+               "<tr><td><b>網址</b></td><td>%3</td></tr>"
+               "<tr><td><b>網址來源</b></td><td>%4</td></tr>"
+               "<tr><td><b>時間</b></td><td>%5</td></tr>%6</table>")
+                .arg(item->source.windowTitle.toHtmlEscaped(), item->source.processName.toHtmlEscaped(), url,
+                     methodLabel(item->source.urlMethod),
+                     item->capturedAt.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")),
+                     item->receivedFrom.isEmpty()
+                         ? QString()
+                         : tr("<tr><td><b>傳送自</b></td><td>%1</td></tr>").arg(item->receivedFrom.toHtmlEscaped()));
+
+    const QStringList formats = m_dropFormats.value(item->id);
+    if (!formats.isEmpty()) {
+        html += tr("<h4>拖放資料格式（診斷用）</h4><ul>");
+        for (const QString &format : formats)
+            html += QStringLiteral("<li><code>%1</code></li>").arg(format.toHtmlEscaped());
+        html += QStringLiteral("</ul>");
+    }
+    m_preview->setHtml(html);
+}
+
+void MainWindow::refreshPeers()
+{
+    const QString previous = targetPeerId();
+    m_peerList->clear();
+    if (m_peers) {
+        const QList<PeerInfo> peers = m_peers->peers();
+        for (const PeerInfo &peer : peers) {
+            auto *row = new QListWidgetItem(tr("%1　%2").arg(peer.name, peer.address.toString()), m_peerList);
+            row->setData(kIdRole, peer.id);
+            row->setData(kIdRole + 1, peer.name);
+            if (peer.id == previous)
+                m_peerList->setCurrentItem(row);
+        }
+        if (!m_peerList->currentItem() && m_peerList->count() > 0)
+            m_peerList->setCurrentRow(0);
+    }
+    for (EdgeStrip *strip : std::as_const(m_strips))
+        strip->setTargetLabel(targetPeerName());
+    updateStatus();
+}
+
+void MainWindow::updateStatus()
+{
+    if (m_strips.isEmpty())
+        m_stripStatus->setText(tr("感應條：關閉"));
+    else
+        m_stripStatus->setText(m_dragMonitor.isDragging() ? tr("感應條：拖曳中（%1 條）").arg(m_strips.size())
+                                                          : tr("感應條：待命（%1 條）").arg(m_strips.size()));
+    m_peerStatus->setText(m_peers ? tr("裝置：%1 台").arg(m_peerList->count()) : tr("裝置：未啟用"));
+    m_itemStatus->setText(tr("口袋：%1 個片段").arg(m_store.items().size()));
+
+    const bool hasSelection = !selectedItemId().isEmpty(); // exactly one snippet
+    const qsizetype selectedCount = selectedItemIds().size();
+    m_actCopy->setEnabled(hasSelection);
+    m_actDelete->setEnabled(selectedCount > 0);
+    m_actDelete->setText(selectedCount > 1 ? tr("刪除 %1 個片段(&D)").arg(selectedCount) : tr("刪除片段(&D)"));
+    m_actSend->setEnabled(hasSelection && !targetPeerId().isEmpty());
+    if (selectedCount > 1)
+        m_itemStatus->setText(tr("口袋：%1 個片段（已選取 %2 個）").arg(m_store.items().size()).arg(selectedCount));
+    m_actExport->setEnabled(!m_store.items().isEmpty());
+    m_actClear->setEnabled(!m_store.items().isEmpty());
+}
+
+QString MainWindow::selectedItemId() const
+{
+    const QStringList ids = selectedItemIds();
+    return ids.size() == 1 ? ids.first() : QString();
+}
+
+QStringList MainWindow::selectedItemIds() const
+{
+    QStringList ids;
+    if (!m_tree)
+        return ids;
+    for (int g = 0; g < m_tree->topLevelItemCount(); ++g) {
+        const QTreeWidgetItem *group = m_tree->topLevelItem(g);
+        for (int c = 0; c < group->childCount(); ++c) {
+            if (group->child(c)->isSelected())
+                ids.append(group->child(c)->data(0, kIdRole).toString());
+        }
+    }
+    return ids;
+}
+
+void MainWindow::selectItem(const QString &id)
+{
+    for (int g = 0; g < m_tree->topLevelItemCount(); ++g) {
+        QTreeWidgetItem *group = m_tree->topLevelItem(g);
+        for (int c = 0; c < group->childCount(); ++c) {
+            if (group->child(c)->data(0, kIdRole).toString() == id) {
+                m_tree->setCurrentItem(group->child(c));
+                return;
+            }
+        }
+    }
+}
+
+QString MainWindow::targetPeerId() const
+{
+    const QListWidgetItem *current = m_peerList ? m_peerList->currentItem() : nullptr;
+    return current ? current->data(kIdRole).toString() : QString();
+}
+
+QString MainWindow::targetPeerName() const
+{
+    const QListWidgetItem *current = m_peerList ? m_peerList->currentItem() : nullptr;
+    return current ? current->data(kIdRole + 1).toString() : QString();
+}
+
+// ------------------------------------------------------------------ actions
+
+void MainWindow::openPocketFile()
+{
+    const QString path = QFileDialog::getOpenFileName(this, tr("開啟口袋檔"), QString(), tr("EdgeFlow 口袋 (*.json)"));
+    if (path.isEmpty())
+        return;
+    QString error;
+    if (!m_store.load(path, &error))
+        QMessageBox::warning(this, tr("無法開啟"), error);
+}
+
+void MainWindow::savePocketFileAs()
+{
+    const QString path = QFileDialog::getSaveFileName(this, tr("另存口袋檔"), QStringLiteral("pocket.json"), tr("EdgeFlow 口袋 (*.json)"));
+    if (path.isEmpty())
+        return;
+    QString error;
+    if (!m_store.save(path, &error))
+        QMessageBox::warning(this, tr("無法儲存"), error);
+    else
+        statusBar()->showMessage(tr("已另存到 %1").arg(QDir::toNativeSeparators(path)), 4000);
+}
+
+void MainWindow::exportMarkdown()
+{
+    const QString path = QFileDialog::getSaveFileName(this, tr("匯出 Markdown"), QStringLiteral("筆記.md"), tr("Markdown (*.md)"));
+    if (path.isEmpty())
+        return;
+    QString error;
+    if (!m_store.exportMarkdown(path, &error))
+        QMessageBox::warning(this, tr("匯出失敗"), error);
+    else
+        statusBar()->showMessage(tr("已匯出到 %1").arg(QDir::toNativeSeparators(path)), 4000);
+}
+
+void MainWindow::deleteSelected()
+{
+    const QStringList ids = selectedItemIds();
+    if (ids.isEmpty())
+        return;
+    if (ids.size() > 1
+        && QMessageBox::question(this, tr("刪除片段"), tr("確定要刪除選取的 %1 個片段嗎？").arg(ids.size())) != QMessageBox::Yes)
+        return;
+    const int removed = m_store.removeItems(ids);
+    statusBar()->showMessage(tr("已刪除 %1 個片段").arg(removed), 4000);
+}
+
+void MainWindow::clearPocket()
+{
+    if (QMessageBox::question(this, tr("清空口袋"), tr("確定要刪除口袋中的 %1 個片段嗎？").arg(m_store.items().size()))
+        == QMessageBox::Yes)
+        m_store.clear();
+}
+
+void MainWindow::copySelected()
+{
+    const PocketItem *item = m_store.find(selectedItemId());
+    if (!item)
+        return;
+    if (item->kind == QLatin1String("image") && !QFileInfo::exists(item->imagePath)) {
+        notify(tr("無法複製"), tr("圖片檔已不存在：%1").arg(QDir::toNativeSeparators(item->imagePath)));
+        return;
+    }
+    QMimeData *mime = createMimeData(*item, MimePurpose::Clipboard);
+    TestLog::write(QStringLiteral("pocket_copy"), {{QStringLiteral("kind"), item->kind},
+                                                   {QStringLiteral("formats"), QJsonArray::fromStringList(mime->formats())}});
+    QGuiApplication::clipboard()->setMimeData(mime); // the clipboard takes ownership
+    notify(tr("已複製"), tr("%1 已放進剪貼簿，到 Word 或 PPT 按 Ctrl+V 貼上").arg(item->summary(30)));
+}
+
+void MainWindow::sendSelected()
+{
+    if (const PocketItem *item = m_store.find(selectedItemId()))
+        sendItem(*item);
+}
+
+void MainWindow::about()
+{
+    QMessageBox::about(this, tr("關於 EdgeFlow"),
+                       tr("<b>EdgeFlow</b> 螢幕邊緣磁吸口袋與跨裝置傳送門（技術驗證原型）<br>"
+                          "Qt %1・視窗程式設計期末專題").arg(QString::fromLatin1(qVersion())));
+}
+
+void MainWindow::quit()
+{
+    m_quitting = true;
+    m_autosave.stop();
+    m_store.save(pocketPath());
+    QApplication::quit();
+}
+
+void MainWindow::showPocket()
+{
+    showNormal();
+    raise();
+    activateWindow();
+}
+
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    if (m_tray && !m_quitting) {
+        hide();
+        event->ignore();
+        if (!m_trayHintShown) {
+            m_trayHintShown = true;
+            m_tray->showMessage(tr("EdgeFlow 仍在執行"), tr("感應條會繼續運作；要結束請在系統匣圖示按右鍵選「離開」。"),
+                                QSystemTrayIcon::Information, 4000);
+        }
+        return;
+    }
+    QMainWindow::closeEvent(event);
+}
+
+// ------------------------------------------------------------------ paths
+
+QString MainWindow::pocketPath() const
+{
+    if (!m_options.dataDir.isEmpty())
+        return QDir(m_options.dataDir).filePath(QStringLiteral("pocket.json"));
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("pocket.json"));
+}
+
+QString MainWindow::imageDir() const
+{
+    return QFileInfo(pocketPath()).absoluteDir().filePath(QStringLiteral("images"));
+}
+
+QString MainWindow::receiveDir() const
+{
+    if (!m_options.dataDir.isEmpty())
+        return QDir(m_options.dataDir).filePath(QStringLiteral("received"));
+    return QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)).filePath(QStringLiteral("EdgeFlow"));
 }
