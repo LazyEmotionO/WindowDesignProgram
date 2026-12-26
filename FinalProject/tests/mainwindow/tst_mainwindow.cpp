@@ -4,6 +4,11 @@
 
 #include <QAction>
 #include <QApplication>
+#include <QClipboard>
+#include <QDir>
+#include <QFile>
+#include <QMimeData>
+#include <QUrl>
 #include <QHostAddress>
 #include <QImage>
 #include <QListWidget>
@@ -292,6 +297,71 @@ private slots:
         preview = receiverPreview->toPlainText();
         QVERIFY2(preview.contains(QStringLiteral("Spec.pdf - Adobe Acrobat")), qPrintable(preview));
         QVERIFY(preview.contains(QStringLiteral("Sender-PC")));
+    }
+
+    void capturedFileKeepsItsFullContent()
+    {
+        // The pocket keeps its own copy: the content stays even after the original is gone.
+        QTemporaryDir outside;
+        const QString original = outside.filePath(QStringLiteral("report.txt"));
+        QFile file(original);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QStringLiteral("期末報告內容\n第二行").toUtf8());
+        file.close();
+
+        auto *mime = new QMimeData; // offscreen platform: an in-process clipboard, not the real one
+        mime->setUrls({QUrl::fromLocalFile(original)});
+        QGuiApplication::clipboard()->setMimeData(mime);
+        action(QStringLiteral("剪貼簿收進口袋"))->trigger();
+
+        QTreeWidgetItem *captured = nullptr;
+        QTRY_VERIFY((captured = row(QStringLiteral("[檔案] report.txt"))) != nullptr);
+        tree()->setCurrentItem(captured);
+        auto *preview = m_window->findChild<QTextBrowser *>();
+        QVERIFY2(preview->toPlainText().contains(QStringLiteral("期末報告內容")), qPrintable(preview->toPlainText()));
+        QVERIFY(preview->toPlainText().contains(QDir::toNativeSeparators(original))); // original location is shown
+
+        const QDir pocketFiles(m_dir.filePath(QStringLiteral("files")));
+        QVERIFY(QFile::remove(original));
+        tree()->setCurrentItem(row(QStringLiteral("alpha one")));
+        tree()->setCurrentItem(row(QStringLiteral("[檔案] report.txt")));
+        QVERIFY(preview->toPlainText().contains(QStringLiteral("第二行")));
+
+        const QStringList copies = pocketFiles.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        QCOMPARE(copies.size(), 1);
+        action(QStringLiteral("刪除"))->trigger();
+        QVERIFY(!row(QStringLiteral("[檔案] report.txt")));
+        QVERIFY(!pocketFiles.exists(copies.first())); // the pocket's copy is removed with the snippet
+    }
+
+    void deletingNeverTouchesFilesOutsideThePocket()
+    {
+        QTemporaryDir downloads;
+        const QString received = downloads.filePath(QStringLiteral("received.txt"));
+        QFile file(received);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("keep me");
+        file.close();
+
+        PocketStore store;
+        PocketItem item = makeItem(QStringLiteral("r1"), QString(), QStringLiteral("Group R"));
+        item.kind = QStringLiteral("files");
+        item.files = {received};
+        store.add(item);
+        QTemporaryDir data;
+        QVERIFY(store.save(data.filePath(QStringLiteral("pocket.json"))));
+        AppOptions options;
+        options.dataDir = data.path();
+        options.enableStrips = false;
+        options.enableNetwork = false;
+        options.enableHotkey = false;
+        MainWindow window(options);
+        auto *list = window.findChild<QTreeWidget *>();
+        list->setCurrentItem(list->findItems(QStringLiteral("[檔案] received.txt"), Qt::MatchExactly | Qt::MatchRecursive).value(0));
+        QVERIFY(m_window); // keep the fixture alive; only `window` is used here
+        actionOf(window, QStringLiteral("刪除"))->trigger();
+        QVERIFY(list->findItems(QStringLiteral("[檔案] received.txt"), Qt::MatchExactly | Qt::MatchRecursive).isEmpty());
+        QVERIFY(QFile::exists(received));
     }
 
     void rightClickInsideSelectionKeepsIt()

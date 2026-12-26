@@ -73,6 +73,7 @@ private:
 
     void refreshTree();
     void showItem(const QString &id);
+    QString extraSourceRows(const PocketItem &item) const;
     void refreshPreview();                            // current snippet, or a list when several are selected
     void showSelectionSummary(const QStringList &ids);
     void refreshPeers();
@@ -88,6 +89,7 @@ private:
     void exportMarkdown();
     void deleteSelected();
     void clearPocket();
+    void deletePocketCopies(const QList<PocketItem> &items) const;
     void sendSelected();
     void copySelected();
     void about();
@@ -95,6 +97,7 @@ private:
 
     QString pocketPath() const;
     QString imageDir() const;
+    QString filesDir() const; // full copies of captured files, one folder per snippet
     QString receiveDir() const;
 
     AppOptions m_options;

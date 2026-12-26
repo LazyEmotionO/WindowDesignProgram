@@ -3,6 +3,7 @@
 #include "edgestrip.h"
 #include "globalhotkey.h"
 #include "screenedges.h"
+#include "filestore.h"
 #include "testlog.h"
 #include "uiaurl.h"
 
@@ -120,6 +121,44 @@ TransferHeader provenanceHeader(const SourceInfo &source, const QDateTime &captu
 }
 
 constexpr int kSendUrlWaitMs = 1500; // longest a send waits for the browser's address bar
+constexpr qint64 kMaxPocketCopyBytes = 200LL * 1024 * 1024; // larger drops stay where they are
+
+// One file in the preview: the picture, the text, or what it is and how to open it.
+QString filePreviewHtml(const QString &path)
+{
+    const QFileInfo info(path);
+    const QString native = QDir::toNativeSeparators(path).toHtmlEscaped();
+    const QString folderLink = QStringLiteral("<a href=\"%1\">開啟所在資料夾</a>")
+                                   .arg(QUrl::fromLocalFile(info.absolutePath()).toString().toHtmlEscaped());
+    QString html = QStringLiteral("<h4>%1</h4>").arg(info.fileName().toHtmlEscaped());
+    if (info.isDir())
+        return html + QStringLiteral("<p>資料夾（沒有複製進口袋）：<code>%1</code><br>%2</p>").arg(native, folderLink);
+
+    const FilePreview preview = previewFile(path);
+    if (!preview.exists)
+        return html + QStringLiteral("<p>找不到檔案：<code>%1</code></p>").arg(native);
+
+    QStringList facts{formatFileSize(preview.size)};
+    if (!preview.typeName.isEmpty())
+        facts.append(preview.typeName.toHtmlEscaped());
+    QStringList links;
+    if (!isRunnableFile(path)) // never run a program or script from a single click
+        links.append(QStringLiteral("<a href=\"%1\">開啟檔案</a>").arg(QUrl::fromLocalFile(path).toString().toHtmlEscaped()));
+    links.append(folderLink);
+    html += QStringLiteral("<p><span style=\"color:gray\">%1</span>　%2</p>")
+                .arg(facts.join(QStringLiteral(" · ")), links.join(QStringLiteral("　")));
+
+    if (preview.isImage) {
+        html += QStringLiteral("<p><img src=\"%1\" width=\"420\"></p>").arg(QUrl::fromLocalFile(path).toString());
+    } else if (preview.isText) {
+        html += QStringLiteral("<pre style=\"white-space: pre-wrap\">%1</pre>").arg(preview.text.toHtmlEscaped());
+        if (preview.truncated)
+            html += QStringLiteral("<p style=\"color:gray\">（檔案較大，只顯示開頭部分；完整內容請按「開啟檔案」）</p>");
+    } else {
+        html += QStringLiteral("<p style=\"color:gray\">這種檔案無法在這裡預覽，內容已完整保存，可以按「開啟檔案」用預設程式開啟。</p>");
+    }
+    return html;
+}
 
 QString methodLabel(const QString &method)
 {
@@ -595,6 +634,15 @@ QString MainWindow::addToPocket(const ExtractedContent &content, const Foregroun
     item.source.url = content.sourceUrl;
     item.source.urlMethod = content.urlMethod;
 
+    if (content.kind == QLatin1String("files")) {
+        // Keep a full copy, so the snippet survives the original being moved or deleted.
+        const CopyResult copy = copyFilesInto(content.files, QDir(filesDir()).filePath(item.id), kMaxPocketCopyBytes);
+        item.files = copy.stored;
+        item.originalFiles = content.files;
+        if (!copy.skipped.isEmpty())
+            notify(tr("部分檔案沒有複製進口袋"), copy.skipped.join(QLatin1Char('\n')));
+    }
+
     if (content.kind == QLatin1String("image")) {
         QDir().mkpath(imageDir());
         item.imagePath = QDir(imageDir()).filePath(item.id + QStringLiteral(".png"));
@@ -938,6 +986,20 @@ void MainWindow::showSelectionSummary(const QStringList &ids)
     m_preview->setHtml(html);
 }
 
+QString MainWindow::extraSourceRows(const PocketItem &item) const
+{
+    QString rows;
+    if (!item.receivedFrom.isEmpty())
+        rows += tr("<tr><td><b>傳送自</b></td><td>%1</td></tr>").arg(item.receivedFrom.toHtmlEscaped());
+    if (!item.originalFiles.isEmpty()) {
+        QStringList paths;
+        for (const QString &file : item.originalFiles)
+            paths.append(QDir::toNativeSeparators(file).toHtmlEscaped());
+        rows += tr("<tr><td><b>原始位置</b></td><td>%1</td></tr>").arg(paths.join(QStringLiteral("<br>")));
+    }
+    return rows;
+}
+
 void MainWindow::showItem(const QString &id)
 {
     const PocketItem *item = id.isEmpty() ? nullptr : m_store.find(id);
@@ -956,10 +1018,8 @@ void MainWindow::showItem(const QString &id)
     if (item->kind == QLatin1String("image")) {
         html += QStringLiteral("<p><img src=\"%1\" width=\"420\"></p>").arg(QUrl::fromLocalFile(item->imagePath).toString());
     } else if (item->kind == QLatin1String("files")) {
-        html += QStringLiteral("<ul>");
         for (const QString &file : item->files)
-            html += QStringLiteral("<li><code>%1</code></li>").arg(QDir::toNativeSeparators(file).toHtmlEscaped());
-        html += QStringLiteral("</ul>");
+            html += filePreviewHtml(file);
     } else {
         html += QStringLiteral("<p>%1</p>").arg(item->text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
     }
@@ -976,9 +1036,7 @@ void MainWindow::showItem(const QString &id)
                 .arg(item->source.windowTitle.toHtmlEscaped(), item->source.processName.toHtmlEscaped(), url,
                      methodLabel(item->source.urlMethod),
                      item->capturedAt.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")),
-                     item->receivedFrom.isEmpty()
-                         ? QString()
-                         : tr("<tr><td><b>傳送自</b></td><td>%1</td></tr>").arg(item->receivedFrom.toHtmlEscaped()));
+                     extraSourceRows(*item));
 
     const QStringList formats = m_dropFormats.value(item->id);
     if (!formats.isEmpty()) {
@@ -1123,15 +1181,46 @@ void MainWindow::deleteSelected()
     if (ids.size() > 1
         && QMessageBox::question(this, tr("刪除片段"), tr("確定要刪除選取的 %1 個片段嗎？").arg(ids.size())) != QMessageBox::Yes)
         return;
+    QList<PocketItem> removedItems;
+    for (const QString &id : ids) {
+        if (const PocketItem *item = m_store.find(id))
+            removedItems.append(*item);
+    }
     const int removed = m_store.removeItems(ids);
+    deletePocketCopies(removedItems);
     statusBar()->showMessage(tr("已刪除 %1 個片段").arg(removed), 4000);
 }
 
 void MainWindow::clearPocket()
 {
     if (QMessageBox::question(this, tr("清空口袋"), tr("確定要刪除口袋中的 %1 個片段嗎？").arg(m_store.items().size()))
-        == QMessageBox::Yes)
+        == QMessageBox::Yes) {
+        const QList<PocketItem> removedItems = m_store.items();
         m_store.clear();
+        deletePocketCopies(removedItems);
+    }
+}
+
+// Removes the screenshots and file copies the pocket made for these snippets. Anything
+// outside the pocket's own folders (originals, files in Downloads\EdgeFlow) is left alone.
+void MainWindow::deletePocketCopies(const QList<PocketItem> &items) const
+{
+    const auto inside = [](const QString &path, const QString &folder) {
+        const QString file = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
+        const QString base = QDir::cleanPath(QFileInfo(folder).absoluteFilePath()) + QLatin1Char('/');
+        return file.startsWith(base, Qt::CaseInsensitive);
+    };
+    for (const PocketItem &item : items) {
+        if (item.kind == QLatin1String("image") && inside(item.imagePath, imageDir()))
+            QFile::remove(item.imagePath);
+        for (const QString &file : item.files) {
+            if (inside(file, filesDir()))
+                QFile::remove(file);
+        }
+        if (!item.id.isEmpty() && !item.id.contains(QLatin1Char('/')) && !item.id.contains(QLatin1Char('\\'))
+            && !item.id.startsWith(QLatin1Char('.')))
+            QDir(filesDir()).rmdir(item.id); // only when it is empty
+    }
 }
 
 void MainWindow::copySelected()
@@ -1200,6 +1289,11 @@ QString MainWindow::pocketPath() const
     if (!m_options.dataDir.isEmpty())
         return QDir(m_options.dataDir).filePath(QStringLiteral("pocket.json"));
     return QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("pocket.json"));
+}
+
+QString MainWindow::filesDir() const
+{
+    return QFileInfo(pocketPath()).absoluteDir().filePath(QStringLiteral("files"));
 }
 
 QString MainWindow::imageDir() const

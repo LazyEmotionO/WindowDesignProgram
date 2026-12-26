@@ -40,6 +40,7 @@ QJsonObject PocketItem::toJson() const
         {QStringLiteral("html"), html},
         {QStringLiteral("imagePath"), imagePath},
         {QStringLiteral("files"), QJsonArray::fromStringList(files)},
+        {QStringLiteral("originalFiles"), QJsonArray::fromStringList(originalFiles)},
         {QStringLiteral("source"), QJsonObject{
              {QStringLiteral("windowTitle"), source.windowTitle},
              {QStringLiteral("processName"), source.processName},
@@ -61,6 +62,8 @@ PocketItem PocketItem::fromJson(const QJsonObject &object)
     item.imagePath = object.value(QStringLiteral("imagePath")).toString();
     for (const QJsonValue &file : object.value(QStringLiteral("files")).toArray())
         item.files.append(file.toString());
+    for (const QJsonValue &file : object.value(QStringLiteral("originalFiles")).toArray())
+        item.originalFiles.append(file.toString());
     const QJsonObject source = object.value(QStringLiteral("source")).toObject();
     item.source.windowTitle = source.value(QStringLiteral("windowTitle")).toString();
     item.source.processName = source.value(QStringLiteral("processName")).toString();
@@ -211,7 +214,8 @@ bool PocketStore::load(const QString &path, QString *error)
     return true;
 }
 
-QString PocketStore::toMarkdown(const std::function<QString(const PocketItem &)> &imageLink) const
+QString PocketStore::toMarkdown(const std::function<QString(const PocketItem &)> &imageLink,
+                                const std::function<QString(const PocketItem &, const QString &)> &fileLink) const
 {
     // Keep groups in the order their first snippet was captured.
     QStringList order;
@@ -244,8 +248,10 @@ QString PocketStore::toMarkdown(const std::function<QString(const PocketItem &)>
                 const QString link = imageLink ? imageLink(*item) : QUrl::fromLocalFile(item->imagePath).toString();
                 md += QStringLiteral("  ![截圖](%1)\n").arg(link);
             } else if (item->kind == QLatin1String("files")) {
-                for (const QString &file : item->files)
-                    md += QStringLiteral("  - 檔案：`%1`\n").arg(QDir::toNativeSeparators(file));
+                for (const QString &file : item->files) {
+                    const QString link = fileLink ? fileLink(*item, file) : QUrl::fromLocalFile(file).toString();
+                    md += QStringLiteral("  - 檔案：[%1](%2)\n").arg(QFileInfo(file).fileName(), link);
+                }
             } else {
                 md += quoteLines(item->text) + QLatin1Char('\n');
             }
@@ -274,7 +280,19 @@ bool PocketStore::exportMarkdown(const QString &path, QString *error) const
             copyFailed = true;
         return imageDirName + QLatin1Char('/') + fileName;
     };
-    const QString markdown = toMarkdown(imageLink);
+    const QString fileDirName = target.completeBaseName() + QStringLiteral("_files");
+    const auto fileLink = [&](const PocketItem &item, const QString &file) {
+        const QFileInfo info(file);
+        const QString relative = fileDirName + QLatin1Char('/') + item.id + QLatin1Char('/') + info.fileName();
+        if (!info.isFile())
+            return QUrl::fromLocalFile(file).toString(); // a folder: link to where it is
+        baseDir.mkpath(fileDirName + QLatin1Char('/') + item.id);
+        QFile::remove(baseDir.filePath(relative));
+        if (!QFile::copy(file, baseDir.filePath(relative)))
+            copyFailed = true;
+        return relative;
+    };
+    const QString markdown = toMarkdown(imageLink, fileLink);
 
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
@@ -287,7 +305,7 @@ bool PocketStore::exportMarkdown(const QString &path, QString *error) const
         return false;
     }
     if (copyFailed) {
-        setError(error, QStringLiteral("Markdown 已匯出，但有圖片無法複製"));
+        setError(error, QStringLiteral("Markdown 已匯出，但有圖片或檔案無法複製"));
         return false;
     }
     return true;

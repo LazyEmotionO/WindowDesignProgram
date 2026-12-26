@@ -26,7 +26,8 @@ struct PocketItem
     QString text;
     QString html;
     QString imagePath;
-    QStringList files;
+    QStringList files;         // full copies kept by the pocket (or the originals, when too big or a folder)
+    QStringList originalFiles; // where the files were when they were captured
     SourceInfo source;
     QString receivedFrom; // device name when the snippet arrived over the LAN, else empty
 
@@ -60,7 +61,9 @@ public:
 
     // Markdown grouped by source. `imageLink` maps an image item to the link target;
     // by default the image's own file URL is used.
-    QString toMarkdown(const std::function<QString(const PocketItem &)> &imageLink = {}) const;
+    // `imageLink` / `fileLink` map an image or a file to its link target; by default the file URL is used.
+    QString toMarkdown(const std::function<QString(const PocketItem &)> &imageLink = {},
+                       const std::function<QString(const PocketItem &, const QString &file)> &fileLink = {}) const;
     // Writes Markdown and copies images next to it into "<name>_images/".
     bool exportMarkdown(const QString &path, QString *error = nullptr) const;
 

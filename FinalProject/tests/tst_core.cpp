@@ -1,5 +1,6 @@
 #include "cfhtml.h"
 #include "edgegeometry.h"
+#include "filestore.h"
 #include "mimeextract.h"
 #include "peerservice.h"
 #include "pocketstore.h"
@@ -15,6 +16,7 @@
 #include <QMimeData>
 #include <QRandomGenerator>
 #include <QSignalSpy>
+#include <QStringEncoder>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
@@ -223,6 +225,137 @@ private slots:
         QFile md(mdPath);
         QVERIFY(md.open(QIODevice::ReadOnly));
         QVERIFY(QString::fromUtf8(md.readAll()).contains(QStringLiteral("](notes_images/img.png)")));
+    }
+
+    void markdownExportCopiesFiles()
+    {
+        QTemporaryDir dir;
+        const QString source = dir.filePath(QStringLiteral("pocket/files/f1/報告.txt"));
+        QVERIFY(QDir().mkpath(QFileInfo(source).absolutePath()));
+        QFile file(source);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("report body");
+        file.close();
+        PocketItem item = makeItem(QStringLiteral("f1"), QString(), QString());
+        item.kind = QStringLiteral("files");
+        item.files = {source};
+        PocketStore store;
+        store.add(item);
+        const QString mdPath = dir.filePath(QStringLiteral("out/notes.md"));
+        QVERIFY(store.exportMarkdown(mdPath));
+        QFile copied(dir.filePath(QStringLiteral("out/notes_files/f1/報告.txt")));
+        QVERIFY(copied.open(QIODevice::ReadOnly));
+        QCOMPARE(copied.readAll(), QByteArray("report body"));
+        QFile md(mdPath);
+        QVERIFY(md.open(QIODevice::ReadOnly));
+        QVERIFY(QString::fromUtf8(md.readAll()).contains(QStringLiteral("](notes_files/f1/報告.txt)")));
+    }
+
+    void pocketItemKeepsOriginalFileLocation()
+    {
+        PocketItem item = makeItem(QStringLiteral("f"), QString(), QString());
+        item.kind = QStringLiteral("files");
+        item.files = {QStringLiteral("C:/pocket/files/f/a.docx")};
+        item.originalFiles = {QStringLiteral("D:/作業/a.docx")};
+        QCOMPARE(PocketItem::fromJson(item.toJson()).originalFiles, item.originalFiles);
+    }
+
+    // ---- Keeping file content in the pocket -----------------------------
+    static QString writeFile(const QString &path, const QByteArray &bytes)
+    {
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size())
+            return {};
+        return path;
+    }
+
+    void copiedFilesAreIdenticalAndSurviveTheOriginal()
+    {
+        QTemporaryDir dir;
+        QByteArray bytes(300 * 1024, Qt::Uninitialized);
+        QRandomGenerator::global()->fillRange(reinterpret_cast<quint32 *>(bytes.data()), bytes.size() / 4);
+        const QString original = writeFile(dir.filePath(QStringLiteral("src/data.bin")), bytes);
+        QVERIFY(!original.isEmpty());
+
+        const CopyResult result = copyFilesInto({original}, dir.filePath(QStringLiteral("pocket/item1")), 10 * 1024 * 1024);
+        QCOMPARE(result.stored.size(), 1);
+        QVERIFY(result.skipped.isEmpty());
+        QVERIFY(result.stored.first() != original);
+        QVERIFY(QFile::remove(original));
+        QFile copy(result.stored.first());
+        QVERIFY(copy.open(QIODevice::ReadOnly));
+        QCOMPARE(copy.readAll(), bytes);
+    }
+
+    void sameNamedFilesGetDistinctCopies()
+    {
+        QTemporaryDir dir;
+        const QString a = writeFile(dir.filePath(QStringLiteral("a/notes.txt")), "first");
+        const QString b = writeFile(dir.filePath(QStringLiteral("b/notes.txt")), "second");
+        const CopyResult result = copyFilesInto({a, b}, dir.filePath(QStringLiteral("pocket")), 1024);
+        QCOMPARE(result.stored.size(), 2);
+        QVERIFY(result.stored.at(0) != result.stored.at(1));
+        QFile second(result.stored.at(1));
+        QVERIFY(second.open(QIODevice::ReadOnly));
+        QCOMPARE(second.readAll(), QByteArray("second"));
+    }
+
+    void foldersAndOversizedFilesStayInPlace()
+    {
+        QTemporaryDir dir;
+        const QString folder = dir.filePath(QStringLiteral("a folder"));
+        QVERIFY(QDir().mkpath(folder));
+        const QString small = writeFile(dir.filePath(QStringLiteral("small.txt")), QByteArray(10, 'x'));
+        const QString big = writeFile(dir.filePath(QStringLiteral("big.bin")), QByteArray(100, 'y'));
+        const CopyResult result = copyFilesInto({folder, small, big}, dir.filePath(QStringLiteral("pocket")), 50);
+        QCOMPARE(result.stored.size(), 3);
+        QCOMPARE(result.stored.at(0), folder); // a folder is kept by reference
+        QVERIFY(result.stored.at(1) != small); // copied
+        QCOMPARE(result.stored.at(2), big);    // over the limit: kept by reference
+        QCOMPARE(result.skipped.size(), 2);
+    }
+
+    void previewDecodesUtf8AndUtf16Text()
+    {
+        QTemporaryDir dir;
+        const QString utf8 = writeFile(dir.filePath(QStringLiteral("a.txt")), QStringLiteral("第一行\n第二行").toUtf8());
+        FilePreview preview = previewFile(utf8);
+        QVERIFY(preview.isText);
+        QCOMPARE(preview.text, QStringLiteral("第一行\n第二行"));
+
+        QStringEncoder toUtf16(QStringEncoder::Utf16LE, QStringEncoder::Flag::WriteBom);
+        const QString utf16 = writeFile(dir.filePath(QStringLiteral("b.csv")), toUtf16.encode(QStringLiteral("名稱,數量")));
+        preview = previewFile(utf16);
+        QVERIFY(preview.isText);
+        QCOMPARE(preview.text, QStringLiteral("名稱,數量"));
+    }
+
+    void previewTreatsBinaryAsBinaryAndTruncatesLongText()
+    {
+        QTemporaryDir dir;
+        const QString binary = writeFile(dir.filePath(QStringLiteral("blob.txt")), QByteArray("ab\0cd", 5));
+        FilePreview preview = previewFile(binary);
+        QVERIFY(!preview.isText);
+        QCOMPARE(preview.size, qint64(5));
+
+        const QString longText = writeFile(dir.filePath(QStringLiteral("long.log")), QByteArray(5000, 'z'));
+        preview = previewFile(longText, 1000);
+        QVERIFY(preview.isText);
+        QVERIFY(preview.truncated);
+        QCOMPARE(preview.text.size(), 1000);
+
+        const QString picture = dir.filePath(QStringLiteral("pic.png"));
+        QImage(3, 3, QImage::Format_RGB32).save(picture);
+        QVERIFY(previewFile(picture).isImage);
+        QVERIFY(!previewFile(dir.filePath(QStringLiteral("missing.txt"))).exists);
+    }
+
+    void runnableFilesAreRecognised()
+    {
+        QVERIFY(isRunnableFile(QStringLiteral("C:/x/setup.EXE")));
+        QVERIFY(isRunnableFile(QStringLiteral("run.bat")));
+        QVERIFY(!isRunnableFile(QStringLiteral("report.pdf")));
     }
 
     // ---- Drop data extraction -----------------------------------------
