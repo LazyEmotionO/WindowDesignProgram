@@ -1,12 +1,16 @@
-// dndprobe: drives a real Windows drag-and-drop (or a click) with synthetic mouse
-// input so EdgeFlow's edge strips can be verified end to end.
-//
+// ============================================================================
+// tools/dndprobe/main.cpp：端對端測試工具（模擬真實的拖放與點擊）
+// ----------------------------------------------------------------------------
+// 用 Windows 的 SendInput 產生「真的」滑鼠動作，驗證 EdgeFlow 的感應條：
+//   click 模式：在邊緣點一下，確認點擊會穿透感應條、落到後面的視窗
+//   drag 模式：從測試視窗拖一段文字到邊緣，確認感應條能接收、會不會搶焦點、
+//              傳送門的停留時間判斷是否正確
+// 用法：
 //   dndprobe click --edge left|right --out result.json
 //   dndprobe drag  --edge left|right [--hold-ms N] [--source-url URL] [--text T] --out result.json
-//
-// Safety: the probe only releases or clicks when the window under the target point
-// belongs to the probe or to EdgeFlow (FinalProject.exe); otherwise it moves back
-// and releases over its own window, so nothing is ever dropped into the user's apps.
+// 安全措施：只有目標位置的視窗屬於本工具或 EdgeFlow（FinalProject.exe）時才會放開或點擊；
+// 否則會移回自己的視窗再放開，絕不會把東西放進使用者的其他程式。
+// ============================================================================
 
 #include "edgegeometry.h"
 
@@ -30,10 +34,12 @@
 #include <thread>
 #include <windows.h>
 
+// 匿名命名空間：只在本檔使用的函式與類別
 namespace {
 
-// ---------------------------------------------------------------- Win32 helpers
+// ---------------------------------------------------------------- Win32 輔助函式
 
+// 用 EnumDisplayMonitors 列出所有螢幕的實體像素矩形
 QList<QRect> monitorRects()
 {
     QList<QRect> rects;
@@ -49,6 +55,7 @@ QList<QRect> monitorRects()
     return rects;
 }
 
+// 用 SendInput 把游標移到指定的實體像素位置（座標換算成虛擬桌面的 0～65535）
 void moveTo(const QPoint &p)
 {
     const int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -63,6 +70,7 @@ void moveTo(const QPoint &p)
     SendInput(1, &input, sizeof(INPUT));
 }
 
+// 用 SendInput 按下或放開滑鼠左鍵
 void leftButton(bool down)
 {
     INPUT input{};
@@ -71,11 +79,13 @@ void leftButton(bool down)
     SendInput(1, &input, sizeof(INPUT));
 }
 
+// 暫停目前的執行緒（只在送出滑鼠動作的背景執行緒使用）
 void sleepMs(int ms)
 {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
+// 某個視窗的資訊：代碼、標題、類別名稱、所屬程式
 struct WindowInfo
 {
     QString title;
@@ -83,6 +93,7 @@ struct WindowInfo
     quint32 pid = 0;
 };
 
+// 讀取視窗的標題、類別名稱與所屬程式
 WindowInfo describe(HWND hwnd)
 {
     WindowInfo info;
@@ -103,21 +114,25 @@ WindowInfo describe(HWND hwnd)
     return info;
 }
 
+// 某個位置最上層的頂層視窗（WindowFromPoint 找到的可能是子視窗，用 GetAncestor 取最外層）
 WindowInfo windowAt(const QPoint &p)
 {
     return describe(GetAncestor(WindowFromPoint(POINT{p.x(), p.y()}), GA_ROOT));
 }
 
+// 是不是本工具或 EdgeFlow 的視窗（只有這兩種情況才允許點擊或放開）
 bool isOurs(const WindowInfo &w)
 {
     return w.pid == GetCurrentProcessId() || w.process.compare(QStringLiteral("FinalProject.exe"), Qt::CaseInsensitive) == 0;
 }
 
+// 把視窗資訊轉成 JSON（寫進測試結果）
 QJsonObject toJson(const WindowInfo &w)
 {
     return {{QStringLiteral("title"), w.title}, {QStringLiteral("process"), w.process}};
 }
 
+// 視窗目前的實體像素位置
 QRect nativeRectOf(QWidget *w)
 {
     RECT r;
@@ -125,10 +140,11 @@ QRect nativeRectOf(QWidget *w)
     return QRect(r.left, r.top, r.right - r.left, r.bottom - r.top);
 }
 
+// 用實體像素擺放視窗
 void placeNative(QWidget *w, const QRect &r, bool topmost)
 {
-    // Twice: moving onto a monitor with a different scale factor triggers WM_DPICHANGED,
-    // which resizes the window; the second call lands it exactly once it is on that monitor.
+    // 擺兩次：移到縮放比例不同的螢幕時會觸發 WM_DPICHANGED，視窗大小會被改掉；
+    // 第二次擺放時視窗已經在那個螢幕上，就會剛好落在正確位置
     for (int i = 0; i < 2; ++i) {
         SetWindowPos(reinterpret_cast<HWND>(w->winId()), topmost ? HWND_TOPMOST : HWND_TOP, r.x(), r.y(), r.width(),
                      r.height(), SWP_SHOWWINDOW);
@@ -136,6 +152,7 @@ void placeNative(QWidget *w, const QRect &r, bool topmost)
     }
 }
 
+// 組出含 SourceURL 的 CF_HTML，模擬瀏覽器拖曳網頁文字時附帶的資料
 QByteArray cfHtml(const QByteArray &fragment, const QByteArray &sourceUrl)
 {
     const QByteArray prefix = "<html><body>\r\n<!--StartFragment-->";
@@ -151,8 +168,9 @@ QByteArray cfHtml(const QByteArray &fragment, const QByteArray &sourceUrl)
     return header + prefix + fragment + suffix;
 }
 
-// ---------------------------------------------------------------- probe windows
+// ---------------------------------------------------------------- 測試用視窗
 
+// 拖曳來源：滑鼠按下並移動後，用 QDrag 拖出一段文字（可附帶 SourceURL）
 class DragSource : public QLabel
 {
 public:
@@ -185,7 +203,7 @@ protected:
             mime->setData(QStringLiteral("application/x-qt-windows-mime;value=\"HTML Format\""), cfHtml(m_text, m_url));
         QDrag drag(this);
         drag.setMimeData(mime);
-        result = drag.exec(Qt::CopyAction | Qt::MoveAction, Qt::CopyAction); // blocks until release on Windows
+        result = drag.exec(Qt::CopyAction | Qt::MoveAction, Qt::CopyAction);  // 在 Windows 上會停在這裡，直到放開滑鼠才回傳結果
     }
 
 private:
@@ -194,6 +212,7 @@ private:
     QPoint m_press;
 };
 
+// 接收器：放在感應條正後方。如果點擊或放下「穿透」了感應條，就會落到這裡
 class Catcher : public QLabel
 {
 public:
@@ -214,7 +233,7 @@ protected:
     void dragEnterEvent(QDragEnterEvent *event) override { event->acceptProposedAction(); }
     void dropEvent(QDropEvent *event) override
     {
-        dropped = true; // the drop fell through the edge strip
+        dropped = true;  // 放下穿透了感應條
         event->acceptProposedAction();
     }
     void mousePressEvent(QMouseEvent *) override { clicked = true; }
@@ -222,16 +241,18 @@ protected:
 
 } // namespace
 
+// 主程式：解析參數 → 找出目標邊緣 → 擺好接收器 → 在背景執行緒送出滑鼠動作 → 輸出結果
 int main(int argc, char *argv[])
 {
     QApplication app(argc, argv);
+    // 命令列參數
     QCommandLineParser parser;
-    parser.addPositionalArgument(QStringLiteral("mode"), QStringLiteral("click or drag"));
-    const QCommandLineOption edgeOpt(QStringLiteral("edge"), QStringLiteral("left or right"), QStringLiteral("edge"), QStringLiteral("left"));
-    const QCommandLineOption holdOpt(QStringLiteral("hold-ms"), QStringLiteral("Time to hold at the edge."), QStringLiteral("ms"), QStringLiteral("150"));
-    const QCommandLineOption urlOpt(QStringLiteral("source-url"), QStringLiteral("SourceURL in the HTML Format."), QStringLiteral("url"));
-    const QCommandLineOption textOpt(QStringLiteral("text"), QStringLiteral("Dragged text."), QStringLiteral("text"), QStringLiteral("EdgeFlow 拖放測試文字"));
-    const QCommandLineOption outOpt(QStringLiteral("out"), QStringLiteral("Write the JSON result here."), QStringLiteral("file"));
+    parser.addPositionalArgument(QStringLiteral("mode"), QStringLiteral("click（點擊）或 drag（拖曳）"));
+    const QCommandLineOption edgeOpt(QStringLiteral("edge"), QStringLiteral("left 或 right"), QStringLiteral("edge"), QStringLiteral("left"));
+    const QCommandLineOption holdOpt(QStringLiteral("hold-ms"), QStringLiteral("在邊緣停留的毫秒數。"), QStringLiteral("ms"), QStringLiteral("150"));
+    const QCommandLineOption urlOpt(QStringLiteral("source-url"), QStringLiteral("HTML Format 中的 SourceURL。"), QStringLiteral("url"));
+    const QCommandLineOption textOpt(QStringLiteral("text"), QStringLiteral("要拖曳的文字。"), QStringLiteral("text"), QStringLiteral("EdgeFlow 拖放測試文字"));
+    const QCommandLineOption outOpt(QStringLiteral("out"), QStringLiteral("把 JSON 結果寫到這個檔案。"), QStringLiteral("file"));
     parser.addOptions({edgeOpt, holdOpt, urlOpt, textOpt, outOpt});
     parser.process(app);
 
@@ -240,6 +261,7 @@ int main(int argc, char *argv[])
     const int holdMs = parser.value(holdOpt).toInt();
     QJsonObject result{{QStringLiteral("mode"), mode}, {QStringLiteral("edge"), parser.value(edgeOpt)}, {QStringLiteral("holdMs"), holdMs}};
 
+    // 寫出 JSON 結果並結束程式
     const auto finish = [&](int code) {
         const QByteArray json = QJsonDocument(result).toJson(QJsonDocument::Compact);
         if (parser.isSet(outOpt)) {
@@ -250,10 +272,10 @@ int main(int argc, char *argv[])
         QTimer::singleShot(0, &app, [code] { QCoreApplication::exit(code); });
     };
 
-    // Target: middle of the longest outer edge segment.
+    // 目標位置：最長那段外側邊緣的中點
     const QList<QRect> segments = outerEdgeSegments(monitorRects(), edge, 1, 300);
     if (segments.isEmpty()) {
-        result.insert(QStringLiteral("error"), QStringLiteral("no outer edge found"));
+        result.insert(QStringLiteral("error"), QStringLiteral("找不到外側邊緣"));
         finish(2);
         return QApplication::exec();
     }
@@ -264,12 +286,12 @@ int main(int argc, char *argv[])
     const QPoint target(segment.x(), segment.y() + segment.height() / 2);
     result.insert(QStringLiteral("target"), QJsonArray{target.x(), target.y()});
 
-    // A window of ours under the strip: catches clicks / drops that fall through.
-    Catcher catcher(QStringLiteral("probe catcher"));
+    // 在感應條下方放一個自己的視窗：接住穿透過來的點擊或放下
+    Catcher catcher(QStringLiteral("測試接收區"));
     const QRect catcherRect = edge == ScreenEdge::Left ? QRect(target.x(), target.y() - 150, 360, 300)
                                                        : QRect(target.x() - 359, target.y() - 150, 360, 300);
-    // Topmost so it is above the user's windows, then lift EdgeFlow's strips above it again:
-    // the strip must be the top window at the edge for the click-through check to mean anything.
+    // 接收器設為最上層，蓋過使用者的視窗；再把 EdgeFlow 的感應條拉到它上面。
+    // 感應條必須是邊緣最上層的視窗，「點擊會穿透」的檢查才有意義。
     catcher.setWindowFlag(Qt::WindowStaysOnTopHint);
     catcher.show();
     QApplication::processEvents();
@@ -283,19 +305,21 @@ int main(int argc, char *argv[])
     }
     result.insert(QStringLiteral("stripsAboveCatcher"), stripsLifted);
 
+    // 滑鼠動作在背景執行緒送出（主執行緒要繼續處理事件，拖放才能進行）；done 表示動作完成
     std::atomic<bool> done{false};
     std::thread driver;
     WindowInfo atTarget;
     WindowInfo foregroundAfter;
     bool released = false;
 
+    // click 模式：移到目標位置點一下，再看接收器有沒有收到點擊
     if (mode == QLatin1String("click")) {
         driver = std::thread([&] {
             sleepMs(400);
             moveTo(target);
             sleepMs(200);
             atTarget = windowAt(target);
-            if (isOurs(atTarget)) { // never click into someone else's window
+            if (isOurs(atTarget)) {  // 絕不點擊其他程式的視窗
                 leftButton(true);
                 sleepMs(60);
                 leftButton(false);
@@ -305,6 +329,7 @@ int main(int argc, char *argv[])
             moveTo(catcherRect.center() + QPoint(edge == ScreenEdge::Left ? 120 : -120, 0));
             done = true;
         });
+        // 主執行緒每 50 毫秒檢查背景動作是否完成，完成後整理結果
         QTimer poll;
         QObject::connect(&poll, &QTimer::timeout, &app, [&] {
             if (!done)
@@ -320,7 +345,7 @@ int main(int argc, char *argv[])
         return QApplication::exec();
     }
 
-    // drag
+    // drag 模式：從畫面中央的拖曳來源拖到邊緣，停留 holdMs 毫秒後放開
     DragSource source(parser.value(textOpt).toUtf8(), parser.value(urlOpt).toUtf8());
     const QRect primary = monitorRects().value(0);
     const QRect sourceRect(primary.center().x() - 180, primary.center().y() - 90, 360, 180);
@@ -333,13 +358,15 @@ int main(int argc, char *argv[])
         sleepMs(400);
         moveTo(start);
         sleepMs(150);
-        leftButton(true); // also activates the source window, like a real user
+        leftButton(true);  // 按下（同時讓來源視窗變成前景，和真人操作一樣）
         sleepMs(120);
+        // 先小幅移動，超過拖曳門檻讓 QDrag 開始
         for (int i = 1; i <= 5; ++i) {
             moveTo(start + QPoint(i * 6, 0));
             sleepMs(40);
         }
-        sleepMs(300); // drag loop running; EdgeFlow notices the drag
+        sleepMs(300);  // 拖放已經開始，讓 EdgeFlow 有時間偵測到拖曳
+        // 分 30 步平滑移動到目標位置
         const QPoint from = start + QPoint(30, 0);
         constexpr int steps = 30;
         for (int i = 1; i <= steps; ++i) {
@@ -347,23 +374,26 @@ int main(int argc, char *argv[])
             moveTo(QPoint(int(from.x() + (target.x() - from.x()) * t), int(from.y() + (target.y() - from.y()) * t)));
             sleepMs(16);
         }
-        for (int waited = 0; waited < holdMs; waited += 50) { // keep pushing against the edge
+        for (int waited = 0; waited < holdMs; waited += 50) {  // 持續往邊緣推，模擬使用者停在邊緣
             moveTo(target);
             sleepMs(50);
         }
+        // 放開前確認目標位置是我們的視窗，否則移回來源再放開
         atTarget = windowAt(target);
         if (!isOurs(atTarget)) {
-            moveTo(start); // never drop into someone else's window
+            moveTo(start);  // 絕不把東西放進其他程式的視窗
             sleepMs(200);
         }
         leftButton(false);
         released = true;
         sleepMs(500);
+        // 記錄放下後的前景視窗（確認感應條沒有搶走焦點）
         foregroundAfter = describe(GetForegroundWindow());
         moveTo(start);
         done = true;
     });
 
+    // 主執行緒每 50 毫秒檢查背景動作是否完成，完成後整理拖放結果
     QTimer poll;
     QObject::connect(&poll, &QTimer::timeout, &app, [&] {
         if (!done)
@@ -381,10 +411,11 @@ int main(int argc, char *argv[])
         finish(0);
     });
     poll.start(50);
+    // 最多等 20 秒，逾時就放開滑鼠並結束
     QTimer::singleShot(20000, &app, [&] {
         if (done)
             return;
-        result.insert(QStringLiteral("error"), QStringLiteral("timeout"));
+        result.insert(QStringLiteral("error"), QStringLiteral("逾時"));
         leftButton(false);
         finish(3);
     });

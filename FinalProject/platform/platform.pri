@@ -1,5 +1,11 @@
-# Windows-specific pieces: foreground window, UI Automation, native monitor layout, global hotkey.
-!win32: error("EdgeFlow currently supports Windows only")
+# ============================================================================
+# platform.pri：平台層的檔案清單
+# ----------------------------------------------------------------------------
+# 平台層：前景視窗、UI Automation、螢幕實體像素位置、全域快捷鍵（都需要 Windows API）
+# ============================================================================
+
+# 不是 Windows 時直接停止建置並顯示原因
+!win32: error("EdgeFlow 目前只支援 Windows")
 
 INCLUDEPATH += $$PWD
 
@@ -15,4 +21,5 @@ SOURCES += \
     $$PWD/screenedges.cpp \
     $$PWD/uiaurl.cpp
 
+# 連結的 Windows 函式庫：ole32 / oleaut32（COM 與 UI Automation）、user32（視窗、滑鼠、快捷鍵）
 LIBS += -lole32 -loleaut32 -luser32

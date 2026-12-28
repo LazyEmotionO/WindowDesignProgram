@@ -1,13 +1,18 @@
+// ============================================================================
+// selftest.h：需要真實 Windows 桌面的自我測試（--selftest）
+// ----------------------------------------------------------------------------
+// 這些測試確認核心技術在實際電腦上可行，結果輸出到標準輸出與 --test-log：
+//   screens：感應條是否精準落在螢幕外側邊緣，待命時是否滑鼠穿透
+//   uia：UI Automation 能否讀到輸入框的值（讀網址列的備援方法）
+//   net：本機 127.0.0.1 上傳送 2 KB 文字、1 MB 與 10 MB 檔案，並檢查 SHA-256
+// ============================================================================
 #ifndef SELFTEST_H
 #define SELFTEST_H
 
+// 前置宣告
 struct AppOptions;
 
-// Feasibility self tests that need a real Windows desktop (run with --selftest):
-//   screens  edge strips land on the outer monitor edges and are click-through when idle
-//   uia      UI Automation can read an edit field's value (address-bar fallback)
-//   net      LAN transfer over loopback: text, 1 MB and 10 MB with SHA-256 checks
-// Results go to stdout and to --test-log. Returns the process exit code.
+// 執行 options.selfTest 指定的自我測試，回傳程式結束碼（0 = 通過，1 = 失敗）
 int runSelfTest(const AppOptions &options);
 
 #endif // SELFTEST_H

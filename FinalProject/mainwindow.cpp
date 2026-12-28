@@ -1,3 +1,20 @@
+// ============================================================================
+// mainwindow.cpp：口袋主視窗的實作
+// ----------------------------------------------------------------------------
+// 本檔依功能分成幾個區塊：
+//   匿名命名空間     PocketTree（片段清單）與預覽、出處相關的輔助函式
+//   建構與解構       建立介面、讀取口袋、連接各模組的訊號
+//   介面建立與初始化 QAction、選單、工具列、清單、裝置面板、系統匣、網路、快捷鍵、感應條
+//   收集與傳送       放下、收進口袋、讀網址、傳送、接收
+//   畫面更新         清單、預覽、裝置清單、狀態列
+//   選單動作         開啟、另存、匯出、刪除、複製、結束
+//   資料位置         口袋檔、截圖、檔案複本、接收資料夾
+// 主要資料流：
+//   拖到左邊 → EdgeStrip::contentDropped → onContentDropped → addToPocket → PocketStore
+//   拖到右邊 → onContentDropped → sendCaptured → sendContent → PeerService::send
+//   收到內容 → PeerService::itemReceived → onItemReceived → PocketStore + 剪貼簿
+//   PocketStore::changed → refreshTree / updateStatus / 自動存檔
+// ============================================================================
 #include "mainwindow.h"
 
 #include "edgestrip.h"
@@ -42,32 +59,36 @@
 
 #include <functional>
 
+// 匿名命名空間：只在本檔使用的常數、類別與輔助函式
 namespace {
 
-constexpr int kStripThickness = 2;   // device-independent pixels
-constexpr int kMinEdgeLength = 200;  // ignore slivers of edge shorter than this
-constexpr int kIdRole = Qt::UserRole;
+constexpr int kStripThickness = 2;  // 感應條待命時的厚度（邏輯像素）
+constexpr int kMinEdgeLength = 200;  // 比 200 邏輯像素短的邊緣不放感應條
+constexpr int kIdRole = Qt::UserRole;  // 清單項目中存放 ID 的資料角色（Qt::UserRole 是自訂資料的起始編號）
 
-// Lets pocket snippets be dragged out (into Word, Explorer, or onto the portal strip)
-// and copied with Ctrl+C.
+// PocketTree：口袋的片段清單，繼承 QTreeWidget 並加上兩個功能：
+//   1. 片段可以拖出去（拖進 Word、檔案總管，或拖到右邊緣傳送）
+//   2. Ctrl+C 複製整個片段（圖片、含格式的文字或檔案），而不是只複製那一行字
 class PocketTree : public QTreeWidget
 {
 public:
-    using MimeProvider = std::function<QMimeData *(const QString &id)>;
+    using MimeProvider = std::function<QMimeData *(const QString &id)>;  // 依片段 ID 產生拖曳資料的函式（由 MainWindow 提供）
 
     explicit PocketTree(MimeProvider provider, QWidget *parent = nullptr)
         : QTreeWidget(parent)
         , m_provider(std::move(provider))
     {
+        // 只允許從清單拖出去，不接受拖進來
         setDragEnabled(true);
         setDragDropMode(QAbstractItemView::DragOnly);
     }
 
-    void setCopyHandler(std::function<void()> handler) { m_onCopy = std::move(handler); }
+    void setCopyHandler(std::function<void()> handler) { m_onCopy = std::move(handler); }  // 設定按下 Ctrl+C 時要執行的動作
 
 protected:
-    // Item views have a built-in Ctrl+C that copies only the row's text; claim the
-    // key here so Ctrl+C copies the whole snippet (picture, formatted text or files).
+    // 清單元件內建的 Ctrl+C 只會複製那一行的文字。
+    // 在 ShortcutOverride 事件中接受 Ctrl+C，代表「這個按鍵由我自己處理」，
+    // Qt 就會把它當成一般按鍵送到下面的 keyPressEvent()。
     bool event(QEvent *event) override
     {
         if (event->type() == QEvent::ShortcutOverride && static_cast<QKeyEvent *>(event)->matches(QKeySequence::Copy)) {
@@ -77,6 +98,7 @@ protected:
         return QTreeWidget::event(event);
     }
 
+    // 收到 Ctrl+C：呼叫複製函式；其他按鍵照原本的方式處理（方向鍵、Delete……）
     void keyPressEvent(QKeyEvent *event) override
     {
         if (event->matches(QKeySequence::Copy)) {
@@ -88,27 +110,29 @@ protected:
         QTreeWidget::keyPressEvent(event);
     }
 
+    // 拖曳時可能提供的格式：純文字、HTML、檔案清單
     QStringList mimeTypes() const override
     {
         return {QStringLiteral("text/plain"), QStringLiteral("text/html"), QStringLiteral("text/uri-list")};
     }
 
+    // 開始拖曳時，Qt 會呼叫這裡取得拖曳資料
     QMimeData *mimeData(const QList<QTreeWidgetItem *> &items) const override
     {
         if (items.isEmpty())
             return nullptr;
-        // With several rows selected, drag the row under the cursor (the current one).
+        // 選了多筆時，只拖滑鼠按住的那一筆（目前項目）；群組標題沒有片段 ID，不能拖
         const QTreeWidgetItem *item = items.contains(currentItem()) ? currentItem() : items.first();
         const QString id = item->data(0, kIdRole).toString();
         return id.isEmpty() ? nullptr : m_provider(id);
     }
 
 private:
-    MimeProvider m_provider;
-    std::function<void()> m_onCopy;
+    MimeProvider m_provider;  // 產生拖曳資料的函式
+    std::function<void()> m_onCopy;  // Ctrl+C 的處理函式
 };
 
-// The provenance fields of a transfer; the caller fills in kind, name and payload.
+// 把片段的出處轉成傳輸標頭的出處欄位；種類、檔名與內容由呼叫端再補上
 TransferHeader provenanceHeader(const SourceInfo &source, const QDateTime &capturedAt)
 {
     TransferHeader header;
@@ -120,10 +144,11 @@ TransferHeader provenanceHeader(const SourceInfo &source, const QDateTime &captu
     return header;
 }
 
-constexpr int kSendUrlWaitMs = 1500; // longest a send waits for the browser's address bar
-constexpr qint64 kMaxPocketCopyBytes = 200LL * 1024 * 1024; // larger drops stay where they are
+constexpr int kSendUrlWaitMs = 1500;  // 傳送前最多等 1.5 秒讀瀏覽器網址列，讀不到就照樣送出
+constexpr qint64 kMaxPocketCopyBytes = 200LL * 1024 * 1024;  // 單次收進口袋的檔案複本上限（200 MB），超過的保留原位置
 
-// One file in the preview: the picture, the text, or what it is and how to open it.
+// 產生預覽區中一個檔案的 HTML：圖片直接顯示、文字檔顯示內容、其他檔案顯示大小與類型，
+// 並附上「開啟檔案」「開啟所在資料夾」連結
 QString filePreviewHtml(const QString &path)
 {
     const QFileInfo info(path);
@@ -131,9 +156,11 @@ QString filePreviewHtml(const QString &path)
     const QString folderLink = QStringLiteral("<a href=\"%1\">開啟所在資料夾</a>")
                                    .arg(QUrl::fromLocalFile(info.absolutePath()).toString().toHtmlEscaped());
     QString html = QStringLiteral("<h4>%1</h4>").arg(info.fileName().toHtmlEscaped());
+    // 資料夾：不預覽內容，只提供開啟位置的連結
     if (info.isDir())
         return html + QStringLiteral("<p>資料夾（沒有複製進口袋）：<code>%1</code><br>%2</p>").arg(native, folderLink);
 
+    // 讀取檔案資訊；找不到檔案時顯示提示
     const FilePreview preview = previewFile(path);
     if (!preview.exists)
         return html + QStringLiteral("<p>找不到檔案：<code>%1</code></p>").arg(native);
@@ -142,12 +169,13 @@ QString filePreviewHtml(const QString &path)
     if (!preview.typeName.isEmpty())
         facts.append(preview.typeName.toHtmlEscaped());
     QStringList links;
-    if (!isRunnableFile(path)) // never run a program or script from a single click
+    if (!isRunnableFile(path))  // 程式與腳本不提供一鍵開啟，避免誤執行
         links.append(QStringLiteral("<a href=\"%1\">開啟檔案</a>").arg(QUrl::fromLocalFile(path).toString().toHtmlEscaped()));
     links.append(folderLink);
     html += QStringLiteral("<p><span style=\"color:gray\">%1</span>　%2</p>")
                 .arg(facts.join(QStringLiteral(" · ")), links.join(QStringLiteral("　")));
 
+    // 依類型顯示內容。檔案內容都經過 toHtmlEscaped() 跳脫，避免內容裡的 < > 被當成 HTML 解讀
     if (preview.isImage) {
         html += QStringLiteral("<p><img src=\"%1\" width=\"420\"></p>").arg(QUrl::fromLocalFile(path).toString());
     } else if (preview.isText) {
@@ -160,6 +188,7 @@ QString filePreviewHtml(const QString &path)
     return html;
 }
 
+// 把網址的取得方式轉成介面上顯示的說明文字
 QString methodLabel(const QString &method)
 {
     if (method == QLatin1String("cf_html"))
@@ -171,6 +200,7 @@ QString methodLabel(const QString &method)
     return QStringLiteral("無（僅記錄視窗標題）");
 }
 
+// 把拖放內容整理成 JSON（只寫進測試紀錄，文字只保留前 200 字）
 QJsonObject contentToJson(const ExtractedContent &content)
 {
     return QJsonObject{{QStringLiteral("kind"), content.kind},
@@ -183,6 +213,7 @@ QJsonObject contentToJson(const ExtractedContent &content)
 
 } // namespace
 
+// 建構子：建立整個介面並啟動各項功能
 MainWindow::MainWindow(const AppOptions &options, QWidget *parent)
     : QMainWindow(parent)
     , m_options(options)
@@ -190,6 +221,7 @@ MainWindow::MainWindow(const AppOptions &options, QWidget *parent)
     setWindowTitle(tr("EdgeFlow 口袋"));
     resize(1000, 640);
 
+    // 1. 建立介面。QAction 要先建立，因為選單、工具列、系統匣都會用到它們
     createActions();
     createMenus();
     createToolBar();
@@ -198,6 +230,8 @@ MainWindow::MainWindow(const AppOptions &options, QWidget *parent)
     createStatusBar();
     createTray();
 
+    // 2. 自動存檔：口袋一有變動就重新整理畫面，並在 400 ms 後存檔
+    //    （單次計時器重新 start() 會重新計時，短時間內多次變動只會存一次）
     m_autosave.setSingleShot(true);
     m_autosave.setInterval(400);
     connect(&m_autosave, &QTimer::timeout, this, [this] {
@@ -210,30 +244,36 @@ MainWindow::MainWindow(const AppOptions &options, QWidget *parent)
         updateStatus();
         m_autosave.start();
     });
+    // 3. 讀取上次的口袋
     if (QFileInfo::exists(pocketPath())) {
         QString error;
         if (!m_store.load(pocketPath(), &error))
             statusBar()->showMessage(error, 8000);
     }
 
+    // 4. 拖曳偵測：拖曳開始／結束時通知感應條；游標停在左邊緣時叫出口袋視窗
     connect(&m_dragMonitor, &DragMonitor::draggingChanged, this, &MainWindow::setDragging);
     connect(&m_dragMonitor, &DragMonitor::restingAtEdge, this, [this](ScreenEdge edge) {
         if (edge == ScreenEdge::Left && m_actStrips->isChecked())
             showPocket();
     });
+    // 接上或拔掉螢幕時，重新計算感應條的位置
     connect(qApp, &QGuiApplication::screenAdded, this, &MainWindow::rebuildStrips);
     connect(qApp, &QGuiApplication::screenRemoved, this, &MainWindow::rebuildStrips);
     setStripsEnabled(m_options.enableStrips);
     m_dragMonitor.start();
 
+    // 5. 區網服務與全域快捷鍵
     if (m_options.enableNetwork)
         startNetwork();
     setupHotkey();
 
+    // 6. 第一次更新畫面
     refreshTree();
     refreshPeers();
     updateStatus();
 
+    // 記錄感應條位置（測試紀錄用）
     QJsonArray strips;
     for (const EdgeStrip *strip : std::as_const(m_strips)) {
         const QRect r = strip->nativeAnchor();
@@ -244,21 +284,26 @@ MainWindow::MainWindow(const AppOptions &options, QWidget *parent)
                                               {QStringLiteral("tcpPort"), m_peers ? int(m_peers->tcpPort()) : 0}});
 }
 
+// 解構子：感應條是沒有 parent 的獨立頂層視窗，不會自動刪除，要自己刪
 MainWindow::~MainWindow()
 {
     qDeleteAll(m_strips);
 }
 
-// ------------------------------------------------------------------ setup
+// ------------------------------------------------------------------ 介面建立與初始化
 
+// 取得圖示：優先使用系統主題圖示（Windows 11 的 Segoe 圖示），沒有時改用 Qt 內建的標準圖示
 QIcon MainWindow::themedIcon(QIcon::ThemeIcon name, int fallback) const
 {
     const QIcon icon = QIcon::fromTheme(name);
     return icon.isNull() ? style()->standardIcon(QStyle::StandardPixmap(fallback)) : icon;
 }
 
+// 建立所有 QAction。每個動作設定：圖示、文字（& 後面的字母是 Alt 快速鍵）、
+// 快捷鍵、狀態列提示，並把 triggered 訊號連接到對應的函式
 void MainWindow::createActions()
 {
+    // 檔案：開啟、另存、匯出、離開
     m_actOpen = new QAction(themedIcon(QIcon::ThemeIcon::DocumentOpen, QStyle::SP_DialogOpenButton), tr("開啟口袋檔(&O)…"), this);
     m_actOpen->setShortcut(QKeySequence::Open);
     m_actOpen->setStatusTip(tr("開啟之前另存的口袋檔"));
@@ -279,6 +324,7 @@ void MainWindow::createActions()
     m_actQuit->setStatusTip(tr("關閉 EdgeFlow 與邊緣感應條"));
     connect(m_actQuit, &QAction::triggered, this, &MainWindow::quit);
 
+    // 編輯：刪除、清空
     m_actDelete = new QAction(themedIcon(QIcon::ThemeIcon::EditDelete, QStyle::SP_TrashIcon), tr("刪除片段(&D)"), this);
     m_actDelete->setShortcut(QKeySequence::Delete);
     m_actDelete->setStatusTip(tr("從口袋刪除選取的片段"));
@@ -288,6 +334,7 @@ void MainWindow::createActions()
     m_actClear->setStatusTip(tr("刪除口袋中的所有片段"));
     connect(m_actClear, &QAction::triggered, this, &MainWindow::clearPocket);
 
+    // 傳送：傳送選取的片段、傳送剪貼簿（快捷鍵來自命令列設定，預設 Ctrl+Alt+S）
     m_actSend = new QAction(themedIcon(QIcon::ThemeIcon::NetworkWireless, QStyle::SP_ArrowRight), tr("傳送到裝置(&T)"), this);
     m_actSend->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_T));
     m_actSend->setStatusTip(tr("把選取的片段傳到右側清單選取的裝置"));
@@ -299,20 +346,23 @@ void MainWindow::createActions()
                                          .arg(QKeySequence(m_options.hotkey).toString(QKeySequence::NativeText)));
     connect(m_actSendClipboard, &QAction::triggered, this, &MainWindow::sendClipboard);
 
+    // 複製：把選取的片段放回剪貼簿
     m_actCopy = new QAction(themedIcon(QIcon::ThemeIcon::EditCopy, QStyle::SP_FileDialogContentsView), tr("複製(&C)"), this);
     m_actCopy->setShortcut(QKeySequence::Copy);
-    // Shown in the menu only: the snippet list handles Ctrl+C itself, and the preview
-    // pane keeps Ctrl+C for copying selected text, so this must not be window-wide.
+    // Ctrl+C 只顯示在選單上：清單自己會處理 Ctrl+C（見 PocketTree），
+    // 預覽區也需要 Ctrl+C 複製選取的文字，所以這個快捷鍵不能設成整個視窗都有效
     m_actCopy->setShortcutContext(Qt::WidgetWithChildrenShortcut);
     m_actCopy->setStatusTip(tr("把選取的片段放回剪貼簿，到 Word、PPT 按 Ctrl+V 貼上（也可以連點兩下）"));
     connect(m_actCopy, &QAction::triggered, this, &MainWindow::copySelected);
 
+    // 剪貼簿收進口袋（預設 Ctrl+Alt+X）
     m_actCaptureClipboard = new QAction(themedIcon(QIcon::ThemeIcon::ListAdd, QStyle::SP_FileDialogNewFolder), tr("剪貼簿收進口袋(&P)"), this);
     m_actCaptureClipboard->setShortcut(QKeySequence(m_options.pocketHotkey));
     m_actCaptureClipboard->setStatusTip(tr("把剪貼簿裡的文字或截圖連同出處收進口袋；在任何程式中按 %1 也可以")
                                             .arg(QKeySequence(m_options.pocketHotkey).toString(QKeySequence::NativeText)));
     connect(m_actCaptureClipboard, &QAction::triggered, this, &MainWindow::captureClipboard);
 
+    // 重新搜尋裝置、感應條開關（可勾選）、關於
     m_actRefreshPeers = new QAction(themedIcon(QIcon::ThemeIcon::ViewRefresh, QStyle::SP_BrowserReload), tr("重新搜尋裝置"), this);
     m_actRefreshPeers->setShortcut(QKeySequence::Refresh);
     m_actRefreshPeers->setStatusTip(tr("重新整理區網內的 EdgeFlow 裝置"));
@@ -328,6 +378,7 @@ void MainWindow::createActions()
     connect(m_actAbout, &QAction::triggered, this, &MainWindow::about);
 }
 
+// 選單列：檔案、編輯、傳送、檢視、說明（&F 表示可以按 Alt+F 開啟）
 void MainWindow::createMenus()
 {
     QMenu *file = menuBar()->addMenu(tr("檔案(&F)"));
@@ -356,6 +407,7 @@ void MainWindow::createMenus()
     help->addAction(m_actAbout);
 }
 
+// 工具列：放常用的動作，用分隔線分成檔案、口袋、傳送、檢視四組
 void MainWindow::createToolBar()
 {
     QToolBar *bar = addToolBar(tr("常用"));
@@ -374,9 +426,12 @@ void MainWindow::createToolBar()
     bar->addAction(m_actStrips);
 }
 
+// 中央區域：左邊是片段清單（PocketTree），右邊是預覽（QTextBrowser），
+// 中間用 QSplitter 分隔，可以拖動調整寬度
 void MainWindow::createCentralWidget()
 {
     auto *splitter = new QSplitter(this);
+    // 建立清單，並提供「依 ID 產生拖曳資料」的函式
     m_tree = new PocketTree([this](const QString &id) -> QMimeData * {
         const PocketItem *item = m_store.find(id);
         TestLog::write(QStringLiteral("pocket_drag_start"), {{QStringLiteral("kind"), item ? item->kind : QString()}});
@@ -385,8 +440,9 @@ void MainWindow::createCentralWidget()
     m_tree->setHeaderLabels({tr("片段（依出處分組）"), tr("時間")});
     m_tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     m_tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    // Ctrl+click / Shift+click / Ctrl+A select several snippets, e.g. to delete them at once.
+    // 可以多選（Ctrl+點選、Shift+點選、Ctrl+A），用來一次刪除多筆
     m_tree->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    // 目前項目或選取範圍改變時：更新預覽與狀態列
     const auto selectionChanged = [this] {
         refreshPreview();
         updateStatus();
@@ -394,25 +450,26 @@ void MainWindow::createCentralWidget()
     connect(m_tree, &QTreeWidget::currentItemChanged, this, selectionChanged);
     connect(m_tree, &QTreeWidget::itemSelectionChanged, this, selectionChanged);
 
-    // Copy a snippet back to the clipboard: Ctrl+C while the list has focus (the preview
-    // keeps its own Ctrl+C for selected text), a double-click, or the right-click menu.
+    // 把片段放回剪貼簿的三種方式：清單有焦點時按 Ctrl+C（預覽區保留自己的 Ctrl+C
+    // 用來複製選取的文字）、連點兩下、右鍵選單
     static_cast<PocketTree *>(m_tree)->setCopyHandler([this] { copySelected(); });
     connect(m_tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *item) {
         if (!item->data(0, kIdRole).toString().isEmpty())
             copySelected();
     });
+    // 右鍵選單：在群組標題按右鍵會選取整組；在已選取的範圍內按右鍵會保留多選
     m_tree->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_tree, &QWidget::customContextMenuRequested, this, [this](const QPoint &pos) {
         QTreeWidgetItem *item = m_tree->itemAt(pos);
         if (!item)
             return;
         if (item->data(0, kIdRole).toString().isEmpty()) {
-            // A source group header: select the whole group.
+            // 群組標題（沒有片段 ID）：選取這一組的全部片段
             m_tree->clearSelection();
             for (int c = 0; c < item->childCount(); ++c)
                 item->child(c)->setSelected(true);
         } else if (!item->isSelected()) {
-            m_tree->setCurrentItem(item); // keep an existing multi-selection when right-clicking inside it
+            m_tree->setCurrentItem(item);  // 點在未選取的項目上才改成只選它；點在已選取的範圍內就保留多選
         }
         QMenu menu(this);
         menu.addAction(m_actCopy);
@@ -422,6 +479,7 @@ void MainWindow::createCentralWidget()
         menu.exec(m_tree->viewport()->mapToGlobal(pos));
     });
 
+    // 預覽區：顯示 HTML；按下連結（網址、開啟檔案）時用系統預設程式開啟。清單與預覽寬度比例 3:4
     m_preview = new QTextBrowser(splitter);
     m_preview->setOpenExternalLinks(true);
     splitter->addWidget(m_tree);
@@ -431,6 +489,8 @@ void MainWindow::createCentralWidget()
     setCentralWidget(splitter);
 }
 
+// 右側「區網裝置」停駐面板：上面是本機資訊（名稱、IP、快捷鍵狀態），下面是找到的裝置清單。
+// 面板可以在「檢視」選單中開關。
 void MainWindow::createPeerDock()
 {
     auto *dock = new QDockWidget(tr("區網裝置"), this);
@@ -445,12 +505,14 @@ void MainWindow::createPeerDock()
     dock->setWidget(panel);
     addDockWidget(Qt::RightDockWidgetArea, dock);
     m_viewMenu->addAction(dock->toggleViewAction());
+    // 換選傳送目標時，更新感應條上顯示的目標名稱
     connect(m_peerList, &QListWidget::currentRowChanged, this, [this] {
         for (EdgeStrip *strip : std::as_const(m_strips))
             strip->setTargetLabel(targetPeerName());
     });
 }
 
+// 狀態列右側的三個常駐欄位：感應條狀態、裝置數、片段數
 void MainWindow::createStatusBar()
 {
     m_stripStatus = new QLabel(this);
@@ -461,6 +523,7 @@ void MainWindow::createStatusBar()
     statusBar()->addPermanentWidget(m_itemStatus);
 }
 
+// 系統匣圖示：點一下開啟口袋視窗；右鍵選單提供常用功能
 void MainWindow::createTray()
 {
     setWindowIcon(themedIcon(QIcon::ThemeIcon::DocumentOpenRecent, QStyle::SP_DirIcon));
@@ -481,9 +544,11 @@ void MainWindow::createTray()
             showPocket();
     });
     m_tray->show();
+    // 關閉主視窗時不要結束程式（感應條與快捷鍵要繼續運作）
     QApplication::setQuitOnLastWindowClosed(false);
 }
 
+// 啟動區網服務：依命令列設定建立 PeerService，並連接裝置清單、收到內容、傳送結束三個訊號
 void MainWindow::startNetwork()
 {
     PeerServiceOptions options;
@@ -499,12 +564,14 @@ void MainWindow::startNetwork()
     connect(m_peers, &PeerService::sendFinished, this, &MainWindow::onSendFinished);
 
     QString error;
+    // 啟動失敗（例如埠號被佔用）：顯示原因，傳送功能停用
     if (!m_peers->start(&error)) {
         statusBar()->showMessage(error, 10000);
         TestLog::write(QStringLiteral("net_error"), {{QStringLiteral("error"), error}});
         m_localDevice->setText(tr("區網傳送無法啟動：%1").arg(error));
         return;
     }
+    // 顯示本機名稱、IP 與 TCP 埠，方便確認兩台電腦是否在同一個網段
     const QStringList addresses = m_options.loopbackOnly ? QStringList{QStringLiteral("127.0.0.1")}
                                                          : PeerService::localIPv4Addresses();
     m_localDevice->setText(tr("本機：%1（IP %2，TCP %3）")
@@ -515,6 +582,7 @@ void MainWindow::startNetwork()
                                                    {QStringLiteral("tcpPort"), int(m_peers->tcpPort())}});
 }
 
+// 註冊兩組全域快捷鍵，並把結果（可用或被佔用）顯示在裝置面板
 void MainWindow::setupHotkey()
 {
     if (!m_options.enableHotkey)
@@ -522,6 +590,7 @@ void MainWindow::setupHotkey()
 
     QStringList lines;
     bool allOk = true;
+    // 註冊一組快捷鍵的共用程式：建立 GlobalHotkey、連接到對應的函式、記錄結果
     const auto registerHotkey = [&](GlobalHotkey *&hotkey, const QString &keysText, void (MainWindow::*slot)(),
                                     const QString &name, const QString &purpose) {
         hotkey = new GlobalHotkey(this);
@@ -537,6 +606,7 @@ void MainWindow::setupHotkey()
                         : tr("%1 無法使用（%2），請改用工具列按鈕").arg(keys, hotkey->errorString()));
         allOk = allOk && ok;
     };
+    // Ctrl+Alt+S：傳送剪貼簿；Ctrl+Alt+X：剪貼簿收進口袋
     registerHotkey(m_hotkey, m_options.hotkey, &MainWindow::sendClipboard, QStringLiteral("send"), tr("傳送剪貼簿"));
     registerHotkey(m_pocketHotkey, m_options.pocketHotkey, &MainWindow::captureClipboard, QStringLiteral("pocket"),
                    tr("剪貼簿收進口袋"));
@@ -547,6 +617,7 @@ void MainWindow::setupHotkey()
         statusBar()->showMessage(tr("部分快捷鍵已被其他程式使用，請改用工具列按鈕"), 10000);
 }
 
+// 依目前的螢幕設定重新建立所有感應條（啟動時、螢幕增減時、開關感應條時）
 void MainWindow::rebuildStrips()
 {
     qDeleteAll(m_strips);
@@ -557,6 +628,7 @@ void MainWindow::rebuildStrips()
         return;
     }
 
+    // 計算外側邊緣，每一段建立一條感應條：右邊緣設定停留時間（傳送門），左邊緣不需要停留
     QList<QPair<ScreenEdge, QRect>> restZones;
     const QList<EdgePlacement> placements = computeEdgePlacements(kStripThickness, kMinEdgeLength);
     for (const EdgePlacement &placement : placements) {
@@ -570,6 +642,7 @@ void MainWindow::rebuildStrips()
         });
         strip->show();
         m_strips.append(strip);
+        // 左邊緣同時是「停留叫出口袋」的偵測區域
         if (placement.edge == ScreenEdge::Left)
             restZones.append({placement.edge, placement.nativeRect});
     }
@@ -577,14 +650,16 @@ void MainWindow::rebuildStrips()
     updateStatus();
 }
 
+// 開關感應條
 void MainWindow::setStripsEnabled(bool enabled)
 {
     if (m_actStrips->isChecked() != enabled)
-        m_actStrips->setChecked(enabled); // re-enters through toggled()
+        m_actStrips->setChecked(enabled);  // 勾選狀態改變會觸發 toggled()，再次呼叫本函式並走到 rebuildStrips()
     else
         rebuildStrips();
 }
 
+// DragMonitor 偵測到拖曳開始或結束：通知所有感應條切換狀態
 void MainWindow::setDragging(bool dragging)
 {
     for (EdgeStrip *strip : std::as_const(m_strips))
@@ -593,10 +668,12 @@ void MainWindow::setDragging(bool dragging)
     updateStatus();
 }
 
-// ------------------------------------------------------------------ capture and transfer
+// ------------------------------------------------------------------ 收集與傳送
 
+// 感應條收到放下的內容：右邊緣 → 傳送；左邊緣 → 收進口袋
 void MainWindow::onContentDropped(ScreenEdge edge, const ExtractedContent &content, const ForegroundInfo &source)
 {
+    // 拖曳來源是不是 EdgeFlow 自己（例如從口袋清單拖出去的）
     const bool fromSelf = source.processId == quint32(QCoreApplication::applicationPid());
     QJsonObject log = contentToJson(content);
     log.insert(QStringLiteral("edge"), edge == ScreenEdge::Left ? QStringLiteral("left") : QStringLiteral("right"));
@@ -609,10 +686,12 @@ void MainWindow::onContentDropped(ScreenEdge edge, const ExtractedContent &conte
         statusBar()->showMessage(tr("拖進來的內容無法辨識"), 4000);
         return;
     }
+    // 右邊緣：傳給右側清單選取的裝置
     if (edge == ScreenEdge::Right) {
         sendCaptured(content, source);
         return;
     }
+    // 左邊緣但來源是口袋本身：已經在口袋裡了，不重複收
     if (fromSelf) {
         statusBar()->showMessage(tr("這個片段已經在口袋裡了"), 3000);
         return;
@@ -620,9 +699,12 @@ void MainWindow::onContentDropped(ScreenEdge edge, const ExtractedContent &conte
     addToPocket(content, source);
 }
 
+// 收進口袋：建立片段、記錄出處；圖片存檔、檔案複製；必要時在背景補上網址。
+// 回傳新片段的 ID，失敗時回傳空字串。
 QString MainWindow::addToPocket(const ExtractedContent &content, const ForegroundInfo &source)
 {
     PocketItem item;
+    // 片段的基本資料：唯一 ID、擷取時間、內容與出處
     item.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     item.capturedAt = QDateTime::currentDateTime();
     item.kind = content.kind;
@@ -635,7 +717,8 @@ QString MainWindow::addToPocket(const ExtractedContent &content, const Foregroun
     item.source.urlMethod = content.urlMethod;
 
     if (content.kind == QLatin1String("files")) {
-        // Keep a full copy, so the snippet survives the original being moved or deleted.
+        // 檔案：完整複製一份到 files/<片段ID>/，原檔之後被移動或刪除也不影響；
+        // 沒有複製的（資料夾或太大）跳出通知說明原因
         const CopyResult copy = copyFilesInto(content.files, QDir(filesDir()).filePath(item.id), kMaxPocketCopyBytes);
         item.files = copy.stored;
         item.originalFiles = content.files;
@@ -643,6 +726,7 @@ QString MainWindow::addToPocket(const ExtractedContent &content, const Foregroun
             notify(tr("部分檔案沒有複製進口袋"), copy.skipped.join(QLatin1Char('\n')));
     }
 
+    // 圖片：存成 images/<片段ID>.png
     if (content.kind == QLatin1String("image")) {
         QDir().mkpath(imageDir());
         item.imagePath = QDir(imageDir()).filePath(item.id + QStringLiteral(".png"));
@@ -652,21 +736,23 @@ QString MainWindow::addToPocket(const ExtractedContent &content, const Foregroun
         }
     }
 
+    // 加入口袋（會觸發 changed() → 重新整理清單並自動存檔），並選取新的片段
     m_dropFormats.insert(item.id, content.formats);
     m_store.add(item);
     selectItem(item.id);
     statusBar()->showMessage(tr("已收進口袋：%1").arg(item.summary(30)), 4000);
 
+    // 來自瀏覽器卻沒有網址（例如截圖）：在背景用 UI Automation 讀網址列，讀到後再補上
     if (item.source.url.isEmpty() && isKnownBrowser(source.processName))
         resolveUrlWithUiAutomation(item.id, source.hwnd);
     return item.id;
 }
 
+// Ctrl+Alt+X：把剪貼簿內容收進口袋（PDF 複製的文字、Win+Shift+S 的截圖等）
 void MainWindow::captureClipboard()
 {
-    // The window in front is the document the user is reading: after Win+Shift+S
-    // Windows hands the focus back to it. Pressed inside EdgeFlow itself, there is
-    // no meaningful source window, so the item is labelled as coming from the clipboard.
+    // 前景視窗就是使用者正在看的文件：Win+Shift+S 截圖後，Windows 會把焦點還給它。
+    // 如果是在 EdgeFlow 自己的視窗裡按的，沒有合適的來源視窗，出處就記為「剪貼簿」。
     const ForegroundInfo source = clipboardSourceWindow();
 
     const QMimeData *mime = QGuiApplication::clipboard()->mimeData();
@@ -681,6 +767,7 @@ void MainWindow::captureClipboard()
         notify(tr("剪貼簿是空的"), tr("先複製文字或截圖（Win+Shift+S），再按 %1").arg(keys));
         return;
     }
+    // 剪貼簿內容是從口袋複製出去的：已經在口袋裡了
     if (m_store.find(content.pocketItemId)) {
         notify(tr("已經在口袋裡了"), tr("剪貼簿裡是從口袋複製出來的片段"));
         return;
@@ -690,6 +777,7 @@ void MainWindow::captureClipboard()
         notify(tr("已收進口袋"), tr("%1（出處：%2）").arg(item->summary(30), source.title));
 }
 
+// 在背景讀瀏覽器網址列，讀到後更新片段的出處（不限時間）
 void MainWindow::resolveUrlWithUiAutomation(const QString &itemId, quintptr hwnd)
 {
     readBrowserUrl(hwnd, 0, [this, itemId](const QString &url) {
@@ -703,6 +791,9 @@ void MainWindow::resolveUrlWithUiAutomation(const QString &itemId, quintptr hwnd
     });
 }
 
+// 在背景執行緒讀瀏覽器網址列，完成後在主執行緒呼叫 done(網址)。
+// UI Automation 可能要等幾十毫秒，放到背景執行緒（QtConcurrent::run）畫面才不會卡住。
+// answered 確保 done 只會被呼叫一次（逾時與完成兩者先到先算）。
 void MainWindow::readBrowserUrl(quintptr hwnd, int timeoutMs, std::function<void(const QString &)> done)
 {
     auto answered = std::make_shared<bool>(false);
@@ -712,6 +803,7 @@ void MainWindow::readBrowserUrl(quintptr hwnd, int timeoutMs, std::function<void
         *answered = true;
         done(url);
     };
+    // QFutureWatcher 監看背景工作，完成時在主執行緒發出 finished 訊號
     auto *watcher = new QFutureWatcher<UiaReadResult>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [watcher, answer] {
         const UiaReadResult result = watcher->result();
@@ -722,13 +814,15 @@ void MainWindow::readBrowserUrl(quintptr hwnd, int timeoutMs, std::function<void
                                                    {QStringLiteral("error"), result.error}});
         answer(url);
     });
+    // 有時間限制：時間到就先以空字串回答（背景工作之後才完成也不會再回答一次）
     if (timeoutMs > 0)
         QTimer::singleShot(timeoutMs, this, [answer] { answer(QString()); });
+    // 在 Qt 的執行緒池裡執行 readFirstEditValue(hwnd)
     watcher->setFuture(QtConcurrent::run(readFirstEditValue, hwnd));
 }
 
-// The window the user was working in when pressing a clipboard hotkey. When that is
-// EdgeFlow itself (toolbar button), there is no better provenance than "clipboard".
+// 按下剪貼簿快捷鍵時，使用者正在操作的視窗。如果是 EdgeFlow 自己（按工具列按鈕），
+// 沒有更好的出處，就記為「剪貼簿」。
 ForegroundInfo MainWindow::clipboardSourceWindow() const
 {
     ForegroundInfo window = queryForegroundWindow();
@@ -739,6 +833,7 @@ ForegroundInfo MainWindow::clipboardSourceWindow() const
     return window;
 }
 
+// Ctrl+Alt+S：把剪貼簿內容傳給選取的裝置
 void MainWindow::sendClipboard()
 {
     const ForegroundInfo window = clipboardSourceWindow();
@@ -752,23 +847,26 @@ void MainWindow::sendClipboard()
     sendCaptured(content, window);
 }
 
+// 傳送剛拖曳或複製的內容：組出出處後交給 sendContent()
 void MainWindow::sendCaptured(const ExtractedContent &content, const ForegroundInfo &window)
 {
     if (const PocketItem *item = content.pocketItemId.isEmpty() ? nullptr : m_store.find(content.pocketItemId)) {
-        sendItem(*item); // dragged or copied out of the pocket: keep where it originally came from
+        sendItem(*item);  // 從口袋拖出或複製的：沿用片段原本的出處
         return;
     }
+    // 出處 = 前景視窗 + 資料中附帶的網址
     SourceInfo source;
     source.windowTitle = window.title;
     source.processName = window.processName;
     source.url = content.sourceUrl;
     source.urlMethod = content.urlMethod;
     const QDateTime capturedAt = QDateTime::currentDateTime();
+    // 已經有網址、或來源不是瀏覽器：直接傳送
     if (!source.url.isEmpty() || !isKnownBrowser(window.processName)) {
         sendContent(content, source, capturedAt);
         return;
     }
-    // A browser gave no page URL (a screenshot, for example): read the address bar, but don't hold the send up.
+    // 來源是瀏覽器但沒有網址（例如截圖）：先讀網址列，最多等 kSendUrlWaitMs，避免傳送被拖太久
     readBrowserUrl(window.hwnd, kSendUrlWaitMs, [this, content, source, capturedAt](const QString &url) mutable {
         if (!url.isEmpty()) {
             source.url = url;
@@ -778,6 +876,7 @@ void MainWindow::sendCaptured(const ExtractedContent &content, const ForegroundI
     });
 }
 
+// 傳送口袋裡的片段：轉回 ExtractedContent，出處與擷取時間沿用片段原本記錄的
 void MainWindow::sendItem(const PocketItem &item)
 {
     ExtractedContent content;
@@ -789,7 +888,7 @@ void MainWindow::sendItem(const PocketItem &item)
     sendContent(content, item.source, item.capturedAt);
 }
 
-// Status bar message; also a tray notification when the user is working in another app.
+// 顯示訊息：一律顯示在狀態列；使用者正在用其他程式時，另外跳出系統匣通知
 void MainWindow::notify(const QString &title, const QString &text)
 {
     statusBar()->showMessage(text, 6000);
@@ -797,15 +896,19 @@ void MainWindow::notify(const QString &title, const QString &text)
         m_tray->showMessage(title, text, QSystemTrayIcon::Information, 4000);
 }
 
+// 實際傳送：依內容種類組成傳輸標頭（含出處）交給 PeerService。
+// 檔案每個各傳一次；圖片轉成 PNG；文字以 UTF-8 傳送。
 void MainWindow::sendContent(const ExtractedContent &content, const SourceInfo &source, const QDateTime &capturedAt)
 {
     const QString peerId = targetPeerId();
+    // 沒有可傳送的裝置
     if (!m_peers || peerId.isEmpty()) {
         notify(tr("無法傳送"), tr("找不到可傳送的裝置：請在另一台電腦開啟 EdgeFlow"));
         TestLog::write(QStringLiteral("portal_no_peer"), contentToJson(content));
         return;
     }
 
+    // m_pendingSends 記住每個傳輸 ID 對應的說明，傳送結束時用來顯示「已傳送 ○○」
     QStringList ids;
     if (content.kind == QLatin1String("files")) {
         for (const QString &file : content.files) {
@@ -814,6 +917,7 @@ void MainWindow::sendContent(const ExtractedContent &content, const SourceInfo &
             ids.append(id);
         }
     } else if (content.kind == QLatin1String("image")) {
+        // 圖片：先轉成 PNG 格式的位元組再傳送
         QByteArray png;
         QBuffer buffer(&png);
         buffer.open(QIODevice::WriteOnly);
@@ -838,6 +942,7 @@ void MainWindow::sendContent(const ExtractedContent &content, const SourceInfo &
                                                     {QStringLiteral("transfers"), QJsonArray::fromStringList(ids)}});
 }
 
+// 傳送結束（成功或失敗）：顯示結果
 void MainWindow::onSendFinished(const QString &transferId, bool ok, qint64 bytes, qint64 elapsedMs, const QString &error)
 {
     const QString what = m_pendingSends.take(transferId);
@@ -850,6 +955,8 @@ void MainWindow::onSendFinished(const QString &transferId, bool ok, qint64 bytes
                                                    {QStringLiteral("error"), error}});
 }
 
+// 收到其他電腦傳來的內容：建立片段（沿用對方記錄的出處），並放進剪貼簿，
+// 讓使用者可以直接按 Ctrl+V 貼上
 void MainWindow::onItemReceived(const ReceivedItem &received)
 {
     const TransferHeader &header = received.header;
@@ -861,22 +968,25 @@ void MainWindow::onItemReceived(const ReceivedItem &received)
                                                 {QStringLiteral("integrityOk"), received.integrityOk}});
 
     PocketItem item;
+    // 建立片段：擷取時間沿用對方記錄的時間，並記下「傳送自」
     item.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     item.capturedAt = QDateTime::fromString(header.capturedAt, Qt::ISODateWithMs);
     if (!item.capturedAt.isValid())
         item.capturedAt = QDateTime::currentDateTime();
     item.receivedFrom = header.senderName;
+    // 有出處就沿用
     if (hasSource) {
         item.source.windowTitle = header.sourceTitle;
         item.source.processName = header.sourceProcess;
         item.source.url = header.sourceUrl;
         item.source.urlMethod = header.sourceUrlMethod;
-    } else { // sent by an older EdgeFlow: only the sender is known
+    } else {  // 舊版 EdgeFlow 傳來的沒有出處：只知道是哪台傳的
         item.source.windowTitle = tr("來自 %1").arg(header.senderName);
         item.source.processName = QStringLiteral("EdgeFlow");
     }
     QString notice;
     QString clipboardFormat = QStringLiteral("none");
+    // 依種類放進剪貼簿（touchClipboard 為 false 時不動剪貼簿，測試時使用）
     if (header.kind == QLatin1String("text")) {
         item.kind = QStringLiteral("text");
         item.text = QString::fromUtf8(received.data);
@@ -886,8 +996,8 @@ void MainWindow::onItemReceived(const ReceivedItem &received)
             clipboardFormat = QStringLiteral("text");
         }
     } else if (header.kind == QLatin1String("image") || isImageFile(received.filePath)) {
-        // Screenshots and picture files both land on the clipboard as an image, so
-        // Ctrl+V pastes a picture into LINE, Word or Paint. The file is kept as well.
+        // 截圖與圖片檔都放成「圖片」到剪貼簿，按 Ctrl+V 就能貼到 LINE、Word、小畫家；
+        // 檔案本身也保留在接收資料夾
         const QImage image(received.filePath);
         if (!image.isNull()) {
             item.kind = QStringLiteral("image");
@@ -903,6 +1013,7 @@ void MainWindow::onItemReceived(const ReceivedItem &received)
             notice = tr("檔案已存到 %1").arg(QDir::toNativeSeparators(receiveDir()));
         }
     } else {
+        // 其他檔案：放成「檔案」到剪貼簿，在檔案總管按 Ctrl+V 就能貼上
         item.kind = QStringLiteral("files");
         item.files = {received.filePath};
         notice = tr("檔案已存到 %1，並可直接貼上").arg(QDir::toNativeSeparators(receiveDir()));
@@ -914,14 +1025,17 @@ void MainWindow::onItemReceived(const ReceivedItem &received)
         }
     }
     TestLog::write(QStringLiteral("clipboard_written"), {{QStringLiteral("format"), clipboardFormat}});
+    // 加入口袋並通知使用者
     m_store.add(item);
     if (m_tray)
         m_tray->showMessage(tr("收到來自 %1 的內容").arg(header.senderName), notice, QSystemTrayIcon::Information, 4000);
     statusBar()->showMessage(tr("收到來自 %1 的內容：%2").arg(header.senderName, notice), 6000);
 }
 
-// ------------------------------------------------------------------ views
+// ------------------------------------------------------------------ 畫面更新
 
+// 依出處分組重建片段清單：每個出處一個粗體的群組標題，底下是該出處的片段。
+// 重建前先記住選取狀態，重建後恢復，使用者的選取才不會被打斷。
 void MainWindow::refreshTree()
 {
     const QStringList selectedIds = selectedItemIds();
@@ -938,10 +1052,11 @@ void MainWindow::refreshTree()
             QFont bold = group->font(0);
             bold.setBold(true);
             group->setFont(0, bold);
-            // Headers are not selectable, so a Shift+click range never pulls in a whole group.
+            // 群組標題不能選取也不能拖曳：Shift 選取範圍跨過標題時，才不會把整組都選進來
             group->setFlags(group->flags() & ~(Qt::ItemIsDragEnabled | Qt::ItemIsSelectable));
             groups.insert(item.groupKey(), group);
         }
+        // 片段項目：第一欄是摘要、第二欄是時間，片段 ID 存在 kIdRole
         auto *child = new QTreeWidgetItem(group, {item.summary(), item.capturedAt.toString(QStringLiteral("HH:mm:ss"))});
         child->setData(0, kIdRole, item.id);
         if (selectedIds.contains(item.id))
@@ -949,12 +1064,14 @@ void MainWindow::refreshTree()
         if (item.id == currentId)
             current = child;
     }
+    // 全部展開、恢復目前項目（NoUpdate：不改變選取範圍），再更新預覽
     m_tree->expandAll();
     if (current)
         m_tree->setCurrentItem(current, 0, QItemSelectionModel::NoUpdate);
     refreshPreview();
 }
 
+// 更新預覽：選了多筆時列出清單，否則顯示選取（或目前）的片段
 void MainWindow::refreshPreview()
 {
     const QStringList ids = selectedItemIds();
@@ -966,6 +1083,7 @@ void MainWindow::refreshPreview()
     showItem(ids.size() == 1 ? ids.first() : current ? current->data(0, kIdRole).toString() : QString());
 }
 
+// 多選時的預覽：列出選了哪些片段（最多 50 筆），刪除前可以再確認一次
 void MainWindow::showSelectionSummary(const QStringList &ids)
 {
     constexpr int kMaxListed = 50;
@@ -986,6 +1104,7 @@ void MainWindow::showSelectionSummary(const QStringList &ids)
     m_preview->setHtml(html);
 }
 
+// 出處表格中視情況才有的列：「傳送自」（從區網收到的片段）與「原始位置」（檔案原本的路徑）
 QString MainWindow::extraSourceRows(const PocketItem &item) const
 {
     QString rows;
@@ -1000,6 +1119,7 @@ QString MainWindow::extraSourceRows(const PocketItem &item) const
     return rows;
 }
 
+// 預覽單一片段：內容 + 出處表格 + 拖放資料格式（診斷用）。沒有選取時顯示使用說明。
 void MainWindow::showItem(const QString &id)
 {
     const PocketItem *item = id.isEmpty() ? nullptr : m_store.find(id);
@@ -1015,6 +1135,7 @@ void MainWindow::showItem(const QString &id)
     }
 
     QString html;
+    // 內容：圖片、檔案（逐一預覽）或文字（跳脫 HTML 字元，換行改成 <br>）
     if (item->kind == QLatin1String("image")) {
         html += QStringLiteral("<p><img src=\"%1\" width=\"420\"></p>").arg(QUrl::fromLocalFile(item->imagePath).toString());
     } else if (item->kind == QLatin1String("files")) {
@@ -1024,6 +1145,7 @@ void MainWindow::showItem(const QString &id)
         html += QStringLiteral("<p>%1</p>").arg(item->text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
     }
 
+    // 出處表格。文字都先 toHtmlEscaped()，避免網頁標題裡的 < > 被當成 HTML
     const QString url = item->source.url.isEmpty()
                             ? tr("（無）")
                             : QStringLiteral("<a href=\"%1\">%2</a>").arg(item->source.url.toHtmlEscaped(), item->source.url.toHtmlEscaped());
@@ -1038,6 +1160,7 @@ void MainWindow::showItem(const QString &id)
                      item->capturedAt.toString(QStringLiteral("yyyy-MM-dd HH:mm:ss")),
                      extraSourceRows(*item));
 
+    // 這次執行期間拖進來的片段，額外列出拖放資料的格式（除錯用）
     const QStringList formats = m_dropFormats.value(item->id);
     if (!formats.isEmpty()) {
         html += tr("<h4>拖放資料格式（診斷用）</h4><ul>");
@@ -1048,6 +1171,7 @@ void MainWindow::showItem(const QString &id)
     m_preview->setHtml(html);
 }
 
+// 更新右側裝置清單，盡量保留原本選取的裝置；沒有選取時自動選第一台
 void MainWindow::refreshPeers()
 {
     const QString previous = targetPeerId();
@@ -1057,7 +1181,7 @@ void MainWindow::refreshPeers()
         for (const PeerInfo &peer : peers) {
             auto *row = new QListWidgetItem(tr("%1　%2").arg(peer.name, peer.address.toString()), m_peerList);
             row->setData(kIdRole, peer.id);
-            row->setData(kIdRole + 1, peer.name);
+            row->setData(kIdRole + 1, peer.name);  // kIdRole 存裝置 ID，kIdRole + 1 存裝置名稱
             if (peer.id == previous)
                 m_peerList->setCurrentItem(row);
         }
@@ -1069,6 +1193,7 @@ void MainWindow::refreshPeers()
     updateStatus();
 }
 
+// 更新狀態列文字，以及各動作是否可用（例如沒選片段時「複製」會變灰）
 void MainWindow::updateStatus()
 {
     if (m_strips.isEmpty())
@@ -1079,8 +1204,9 @@ void MainWindow::updateStatus()
     m_peerStatus->setText(m_peers ? tr("裝置：%1 台").arg(m_peerList->count()) : tr("裝置：未啟用"));
     m_itemStatus->setText(tr("口袋：%1 個片段").arg(m_store.items().size()));
 
-    const bool hasSelection = !selectedItemId().isEmpty(); // exactly one snippet
+    const bool hasSelection = !selectedItemId().isEmpty();  // 剛好選了一個片段
     const qsizetype selectedCount = selectedItemIds().size();
+    // 複製與傳送一次只處理一個片段；刪除可以一次多個，選單文字也會顯示數量
     m_actCopy->setEnabled(hasSelection);
     m_actDelete->setEnabled(selectedCount > 0);
     m_actDelete->setText(selectedCount > 1 ? tr("刪除 %1 個片段(&D)").arg(selectedCount) : tr("刪除片段(&D)"));
@@ -1091,12 +1217,14 @@ void MainWindow::updateStatus()
     m_actClear->setEnabled(!m_store.items().isEmpty());
 }
 
+// 剛好選了一個片段時回傳它的 ID；沒選或選了多個時回傳空字串
 QString MainWindow::selectedItemId() const
 {
     const QStringList ids = selectedItemIds();
     return ids.size() == 1 ? ids.first() : QString();
 }
 
+// 依清單順序列出所有選取的片段 ID（群組標題不能選取，只需要檢查片段項目）
 QStringList MainWindow::selectedItemIds() const
 {
     QStringList ids;
@@ -1112,6 +1240,7 @@ QStringList MainWindow::selectedItemIds() const
     return ids;
 }
 
+// 選取指定 ID 的片段（剛收進口袋時使用）
 void MainWindow::selectItem(const QString &id)
 {
     for (int g = 0; g < m_tree->topLevelItemCount(); ++g) {
@@ -1125,6 +1254,7 @@ void MainWindow::selectItem(const QString &id)
     }
 }
 
+// 右側清單目前選取的傳送目標
 QString MainWindow::targetPeerId() const
 {
     const QListWidgetItem *current = m_peerList ? m_peerList->currentItem() : nullptr;
@@ -1137,8 +1267,9 @@ QString MainWindow::targetPeerName() const
     return current ? current->data(kIdRole + 1).toString() : QString();
 }
 
-// ------------------------------------------------------------------ actions
+// ------------------------------------------------------------------ 選單動作
 
+// 開啟之前另存的口袋檔（取代目前的內容）
 void MainWindow::openPocketFile()
 {
     const QString path = QFileDialog::getOpenFileName(this, tr("開啟口袋檔"), QString(), tr("EdgeFlow 口袋 (*.json)"));
@@ -1149,6 +1280,7 @@ void MainWindow::openPocketFile()
         QMessageBox::warning(this, tr("無法開啟"), error);
 }
 
+// 另存口袋檔（口袋本身會自動存檔，這裡是另外存一份副本）
 void MainWindow::savePocketFileAs()
 {
     const QString path = QFileDialog::getSaveFileName(this, tr("另存口袋檔"), QStringLiteral("pocket.json"), tr("EdgeFlow 口袋 (*.json)"));
@@ -1161,6 +1293,7 @@ void MainWindow::savePocketFileAs()
         statusBar()->showMessage(tr("已另存到 %1").arg(QDir::toNativeSeparators(path)), 4000);
 }
 
+// 匯出 Markdown 筆記
 void MainWindow::exportMarkdown()
 {
     const QString path = QFileDialog::getSaveFileName(this, tr("匯出 Markdown"), QStringLiteral("筆記.md"), tr("Markdown (*.md)"));
@@ -1173,6 +1306,7 @@ void MainWindow::exportMarkdown()
         statusBar()->showMessage(tr("已匯出到 %1").arg(QDir::toNativeSeparators(path)), 4000);
 }
 
+// 刪除選取的片段：2 筆以上先確認；刪除後一併清掉口袋自己的複本
 void MainWindow::deleteSelected()
 {
     const QStringList ids = selectedItemIds();
@@ -1181,6 +1315,7 @@ void MainWindow::deleteSelected()
     if (ids.size() > 1
         && QMessageBox::question(this, tr("刪除片段"), tr("確定要刪除選取的 %1 個片段嗎？").arg(ids.size())) != QMessageBox::Yes)
         return;
+    // 先複製一份要刪除的片段資料（刪除後就找不到了），之後用來清除複本
     QList<PocketItem> removedItems;
     for (const QString &id : ids) {
         if (const PocketItem *item = m_store.find(id))
@@ -1191,6 +1326,7 @@ void MainWindow::deleteSelected()
     statusBar()->showMessage(tr("已刪除 %1 個片段").arg(removed), 4000);
 }
 
+// 清空口袋（先確認）
 void MainWindow::clearPocket()
 {
     if (QMessageBox::question(this, tr("清空口袋"), tr("確定要刪除口袋中的 %1 個片段嗎？").arg(m_store.items().size()))
@@ -1201,10 +1337,11 @@ void MainWindow::clearPocket()
     }
 }
 
-// Removes the screenshots and file copies the pocket made for these snippets. Anything
-// outside the pocket's own folders (originals, files in Downloads\EdgeFlow) is left alone.
+// 刪除口袋替這些片段保存的截圖與檔案複本。只刪口袋自己資料夾（images/、files/）裡的檔案；
+// 原始檔案、「下載\EdgeFlow」裡收到的檔案一律不動。
 void MainWindow::deletePocketCopies(const QList<PocketItem> &items) const
 {
+    // 判斷 path 是否位於 folder 之內（Windows 的路徑不分大小寫）
     const auto inside = [](const QString &path, const QString &folder) {
         const QString file = QDir::cleanPath(QFileInfo(path).absoluteFilePath());
         const QString base = QDir::cleanPath(QFileInfo(folder).absoluteFilePath()) + QLatin1Char('/');
@@ -1217,12 +1354,14 @@ void MainWindow::deletePocketCopies(const QList<PocketItem> &items) const
             if (inside(file, filesDir()))
                 QFile::remove(file);
         }
+        // 移除已經清空的 files/<片段ID>/ 資料夾；ID 含有路徑字元時跳過，避免刪到其他位置
         if (!item.id.isEmpty() && !item.id.contains(QLatin1Char('/')) && !item.id.contains(QLatin1Char('\\'))
             && !item.id.startsWith(QLatin1Char('.')))
-            QDir(filesDir()).rmdir(item.id); // only when it is empty
+            QDir(filesDir()).rmdir(item.id);  // rmdir 只會刪除空資料夾
     }
 }
 
+// 把選取的片段放回剪貼簿（Ctrl+C、連點兩下、右鍵「複製」）
 void MainWindow::copySelected()
 {
     const PocketItem *item = m_store.find(selectedItemId());
@@ -1235,16 +1374,18 @@ void MainWindow::copySelected()
     QMimeData *mime = createMimeData(*item, MimePurpose::Clipboard);
     TestLog::write(QStringLiteral("pocket_copy"), {{QStringLiteral("kind"), item->kind},
                                                    {QStringLiteral("formats"), QJsonArray::fromStringList(mime->formats())}});
-    QGuiApplication::clipboard()->setMimeData(mime); // the clipboard takes ownership
+    QGuiApplication::clipboard()->setMimeData(mime);  // 交給剪貼簿之後，由剪貼簿負責釋放 mime
     notify(tr("已複製"), tr("%1 已放進剪貼簿，到 Word 或 PPT 按 Ctrl+V 貼上").arg(item->summary(30)));
 }
 
+// 傳送選取的片段（Ctrl+T）
 void MainWindow::sendSelected()
 {
     if (const PocketItem *item = m_store.find(selectedItemId()))
         sendItem(*item);
 }
 
+// 「關於」對話框
 void MainWindow::about()
 {
     QMessageBox::about(this, tr("關於 EdgeFlow"),
@@ -1252,6 +1393,7 @@ void MainWindow::about()
                           "Qt %1・視窗程式設計期末專題").arg(QString::fromLatin1(qVersion())));
 }
 
+// 結束程式：停止自動存檔計時，立刻存檔，然後離開
 void MainWindow::quit()
 {
     m_quitting = true;
@@ -1260,6 +1402,7 @@ void MainWindow::quit()
     QApplication::quit();
 }
 
+// 顯示口袋視窗並帶到最前面（從系統匣或游標停在左邊緣時叫出）
 void MainWindow::showPocket()
 {
     showNormal();
@@ -1267,6 +1410,8 @@ void MainWindow::showPocket()
     activateWindow();
 }
 
+// 按下視窗的 X：有系統匣時只隱藏視窗（感應條與快捷鍵繼續運作），第一次會跳出提示；
+// 真正結束程式要從系統匣選「離開」
 void MainWindow::closeEvent(QCloseEvent *event)
 {
     if (m_tray && !m_quitting) {
@@ -1282,8 +1427,9 @@ void MainWindow::closeEvent(QCloseEvent *event)
     QMainWindow::closeEvent(event);
 }
 
-// ------------------------------------------------------------------ paths
+// ------------------------------------------------------------------ 資料位置
 
+// 口袋檔：有 --data-dir 時放在指定資料夾；否則在 %APPDATA%\EdgeFlow\EdgeFlow\pocket.json
 QString MainWindow::pocketPath() const
 {
     if (!m_options.dataDir.isEmpty())
@@ -1291,16 +1437,19 @@ QString MainWindow::pocketPath() const
     return QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("pocket.json"));
 }
 
+// 檔案複本：口袋檔旁邊的 files/ 資料夾
 QString MainWindow::filesDir() const
 {
     return QFileInfo(pocketPath()).absoluteDir().filePath(QStringLiteral("files"));
 }
 
+// 截圖：口袋檔旁邊的 images/ 資料夾
 QString MainWindow::imageDir() const
 {
     return QFileInfo(pocketPath()).absoluteDir().filePath(QStringLiteral("images"));
 }
 
+// 收到的檔案：有 --data-dir 時放在其中的 received/；否則放在「下載\EdgeFlow」
 QString MainWindow::receiveDir() const
 {
     if (!m_options.dataDir.isEmpty())

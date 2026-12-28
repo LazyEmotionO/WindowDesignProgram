@@ -1,3 +1,11 @@
+// ============================================================================
+// tst_mainwindow.cpp：口袋主視窗的視窗層測試（QtTest）
+// ----------------------------------------------------------------------------
+// 建立真正的 MainWindow，用 QTest 直接把滑鼠點擊與按鍵事件送進元件，
+// 驗證多選、刪除、右鍵選單、兩個視窗互傳並保留出處、檔案內容保存等流程。
+// 請以 QT_QPA_PLATFORM=offscreen 執行：視窗不會出現在螢幕上，
+// 也不會用到真實的滑鼠、鍵盤與剪貼簿。
+// ============================================================================
 #include "appoptions.h"
 #include "mainwindow.h"
 #include "pocketstore.h"
@@ -23,14 +31,15 @@
 
 #include <memory>
 
-// Pocket list with two source groups:
-//   Group A: alpha one, alpha two
-//   Group B: beta one, beta two
+// 測試開始時的口袋內容（兩個出處群組）：
+//   Group A：alpha one、alpha two
+//   Group B：beta one、beta two
 class TestMainWindow : public QObject
 {
     Q_OBJECT
 
 private:
+    // 建立測試用的文字片段
     static PocketItem makeItem(const QString &id, const QString &text, const QString &windowTitle)
     {
         PocketItem item;
@@ -43,6 +52,7 @@ private:
         return item;
     }
 
+    // 以下輔助函式用來找出視窗裡的元件：片段清單、某一列、群組標題、動作
     QTreeWidget *tree() const { return m_window->findChild<QTreeWidget *>(); }
 
     QTreeWidgetItem *row(const QString &text) const
@@ -69,6 +79,7 @@ private:
         return nullptr;
     }
 
+    // 在指定視窗中找文字以 prefix 開頭的動作
     static QAction *actionOf(const QWidget &window, const QString &prefix)
     {
         for (QAction *a : window.findChildren<QAction *>()) {
@@ -78,6 +89,7 @@ private:
         return nullptr;
     }
 
+    // 網路測試用的設定：只綁定 127.0.0.1，直接把 hello 送給對方；關閉感應條、快捷鍵與剪貼簿
     static AppOptions networkOptions(const QString &dir, const QString &name, quint16 port, quint16 target)
     {
         AppOptions o;
@@ -92,16 +104,18 @@ private:
         return o;
     }
 
+    // 找出文字以 prefix 開頭的片段列（跳過群組標題）
     static QTreeWidgetItem *rowStartingWith(QTreeWidget *tree, const QString &prefix)
     {
         const QList<QTreeWidgetItem *> found = tree->findItems(prefix, Qt::MatchStartsWith | Qt::MatchRecursive);
         for (QTreeWidgetItem *item : found) {
             if (item->parent())
-                return item; // a snippet, not a group header
+                return item;  // 有 parent 的才是片段，沒有 parent 的是群組標題
         }
         return nullptr;
     }
 
+    // 目前清單上所有片段的文字（依順序）
     QStringList rows() const
     {
         QStringList names;
@@ -112,13 +126,15 @@ private:
         return names;
     }
 
+    // 模擬點擊某一列（可以加上 Ctrl、Shift）
     void click(QTreeWidgetItem *item, Qt::KeyboardModifiers modifiers = {})
     {
         QVERIFY(item);
         QTest::mouseClick(tree()->viewport(), Qt::LeftButton, modifiers, tree()->visualItemRect(item).center());
     }
 
-    // Answers the next modal message box (if one opens) and remembers that it did.
+    // 自動回答下一個跳出的確認視窗，並記錄是否真的有跳出來。
+    // singleShot(0) 會在確認視窗的事件迴圈開始後才執行，所以找得到那個視窗。
     void answerNextMessageBox(QMessageBox::StandardButton answer)
     {
         m_sawMessageBox = false;
@@ -130,11 +146,12 @@ private:
         });
     }
 
-    QTemporaryDir m_dir;
-    std::unique_ptr<MainWindow> m_window;
-    bool m_sawMessageBox = false;
+    QTemporaryDir m_dir;  // 每次測試的資料夾（測試結束自動刪除）
+    std::unique_ptr<MainWindow> m_window;  // 受測的主視窗
+    bool m_sawMessageBox = false;  // 是否跳出過確認視窗
 
 private slots:
+    // 每個測試開始前：寫入四個片段的口袋檔，建立主視窗（關閉感應條、網路與快捷鍵）
     void init()
     {
         PocketStore store;
@@ -155,8 +172,9 @@ private slots:
         QCOMPARE(rows().size(), 4);
     }
 
-    void cleanup() { m_window.reset(); }
+    void cleanup() { m_window.reset(); }  // 每個測試結束後關閉主視窗
 
+    // Ctrl+點選可以選取多筆；刪除動作顯示數量，預覽列出選了哪些
     void ctrlClickSelectsSeveralSnippets()
     {
         click(row(QStringLiteral("alpha one")));
@@ -166,6 +184,7 @@ private slots:
         QVERIFY(m_window->findChild<QTextBrowser *>()->toPlainText().contains(QStringLiteral("已選取 2 個片段")));
     }
 
+    // 複製只能用在單一片段：選了多筆時變成不可用
     void singleSnippetActionsAreDisabledForSeveral()
     {
         click(row(QStringLiteral("alpha one")));
@@ -174,6 +193,7 @@ private slots:
         QVERIFY(!action(QStringLiteral("複製"))->isEnabled());
     }
 
+    // 一次刪除多筆會先確認；按「否」就不刪
     void batchDeleteAsksAndCanBeCancelled()
     {
         click(row(QStringLiteral("alpha one")));
@@ -184,6 +204,7 @@ private slots:
         QCOMPARE(rows().size(), 4);
     }
 
+    // 確認後刪除所有選取的片段
     void batchDeleteRemovesAllSelected()
     {
         click(row(QStringLiteral("alpha one")));
@@ -194,9 +215,10 @@ private slots:
         QCOMPARE(rows(), (QStringList{QStringLiteral("alpha two"), QStringLiteral("beta one")}));
     }
 
+    // Shift 範圍選取跨過群組標題時，不會把整組都選進來
     void shiftRangeDoesNotPullInWholeGroup()
     {
-        // alpha two .. beta one crosses the "Group B" header; beta two must stay.
+        // alpha two 到 beta one 的範圍跨過「Group B」標題；beta two 必須保留
         click(row(QStringLiteral("alpha two")));
         click(row(QStringLiteral("beta one")), Qt::ShiftModifier);
         QCOMPARE(tree()->selectedItems().size(), 2);
@@ -205,14 +227,16 @@ private slots:
         QCOMPARE(rows(), (QStringList{QStringLiteral("alpha one"), QStringLiteral("beta two")}));
     }
 
+    // Ctrl+A 選取所有片段
     void ctrlASelectsEverySnippet()
     {
         click(row(QStringLiteral("alpha one")));
         QTest::keyClick(tree(), Qt::Key_A, Qt::ControlModifier);
-        QCOMPARE(tree()->selectedItems().size(), 4); // headers are not selectable
+        QCOMPARE(tree()->selectedItems().size(), 4);  // 群組標題不能選取，所以只有 4 個片段
         QCOMPARE(action(QStringLiteral("刪除"))->text(), QStringLiteral("刪除 4 個片段(&D)"));
     }
 
+    // 只刪一筆時不需要確認
     void singleDeleteNeedsNoConfirmation()
     {
         click(row(QStringLiteral("beta one")));
@@ -223,6 +247,7 @@ private slots:
         QVERIFY(!rows().contains(QStringLiteral("beta one")));
     }
 
+    // 在群組標題按右鍵會選取整組
     void rightClickOnGroupHeaderSelectsTheGroup()
     {
         QTreeWidgetItem *header = groupHeader(QStringLiteral("Group B"));
@@ -237,10 +262,11 @@ private slots:
         QVERIFY(row(QStringLiteral("beta two"))->isSelected());
     }
 
+    // 兩個視窗在本機互傳：接收端顯示片段原本的出處，而不只是傳送端的名稱
     void sentSnippetsKeepTheirProvenance()
     {
-        // Two windows talk over loopback. The receiver must show where each snippet was
-        // originally captured, not just which computer sent it.
+        // 兩個視窗透過 127.0.0.1 互傳。接收端必須顯示片段原本是在哪裡擷取的，
+        // 而不是只顯示哪台電腦傳的。
         QTemporaryDir senderDir;
         QTemporaryDir receiverDir;
         PocketStore store;
@@ -271,7 +297,7 @@ private slots:
         QAction *send = actionOf(sender, QStringLiteral("傳送到"));
         QVERIFY(send);
 
-        // 1) text captured from a web page
+        // 1）從網頁擷取的文字
         senderTree->setCurrentItem(rowStartingWith(senderTree, QStringLiteral("Backpropagation sample")));
         QTRY_VERIFY(send->isEnabled());
         send->trigger();
@@ -286,7 +312,7 @@ private slots:
         QVERIFY(preview.contains(QStringLiteral("傳送自")));
         QVERIFY(preview.contains(QStringLiteral("Sender-PC")));
 
-        // 2) a screenshot taken from a PDF
+        // 2）從 PDF 擷取的截圖
         senderTree->setCurrentItem(rowStartingWith(senderTree, QStringLiteral("[圖片]")));
         QTRY_VERIFY(send->isEnabled());
         send->trigger();
@@ -299,9 +325,10 @@ private slots:
         QVERIFY(preview.contains(QStringLiteral("Sender-PC")));
     }
 
+    // 收進口袋的檔案保留完整內容：預覽顯示全文，刪掉原檔後內容仍在，刪除片段時清掉複本
     void capturedFileKeepsItsFullContent()
     {
-        // The pocket keeps its own copy: the content stays even after the original is gone.
+        // 口袋保存自己的複本：原檔刪掉之後內容仍然存在
         QTemporaryDir outside;
         const QString original = outside.filePath(QStringLiteral("report.txt"));
         QFile file(original);
@@ -309,7 +336,7 @@ private slots:
         file.write(QStringLiteral("期末報告內容\n第二行").toUtf8());
         file.close();
 
-        auto *mime = new QMimeData; // offscreen platform: an in-process clipboard, not the real one
+        auto *mime = new QMimeData;  // offscreen 模式下是程式內部的剪貼簿，不是系統真正的剪貼簿
         mime->setUrls({QUrl::fromLocalFile(original)});
         QGuiApplication::clipboard()->setMimeData(mime);
         action(QStringLiteral("剪貼簿收進口袋"))->trigger();
@@ -319,7 +346,7 @@ private slots:
         tree()->setCurrentItem(captured);
         auto *preview = m_window->findChild<QTextBrowser *>();
         QVERIFY2(preview->toPlainText().contains(QStringLiteral("期末報告內容")), qPrintable(preview->toPlainText()));
-        QVERIFY(preview->toPlainText().contains(QDir::toNativeSeparators(original))); // original location is shown
+        QVERIFY(preview->toPlainText().contains(QDir::toNativeSeparators(original)));  // 預覽顯示原始位置
 
         const QDir pocketFiles(m_dir.filePath(QStringLiteral("files")));
         QVERIFY(QFile::remove(original));
@@ -331,9 +358,10 @@ private slots:
         QCOMPARE(copies.size(), 1);
         action(QStringLiteral("刪除"))->trigger();
         QVERIFY(!row(QStringLiteral("[檔案] report.txt")));
-        QVERIFY(!pocketFiles.exists(copies.first())); // the pocket's copy is removed with the snippet
+        QVERIFY(!pocketFiles.exists(copies.first()));  // 刪除片段時一併刪除口袋的複本
     }
 
+    // 刪除片段時，口袋資料夾以外的檔案（例如收到的檔案）不會被刪
     void deletingNeverTouchesFilesOutsideThePocket()
     {
         QTemporaryDir downloads;
@@ -358,12 +386,13 @@ private slots:
         MainWindow window(options);
         auto *list = window.findChild<QTreeWidget *>();
         list->setCurrentItem(list->findItems(QStringLiteral("[檔案] received.txt"), Qt::MatchExactly | Qt::MatchRecursive).value(0));
-        QVERIFY(m_window); // keep the fixture alive; only `window` is used here
+        QVERIFY(m_window);  // 保留 init() 建立的主視窗；這個測試只使用自己建立的 window
         actionOf(window, QStringLiteral("刪除"))->trigger();
         QVERIFY(list->findItems(QStringLiteral("[檔案] received.txt"), Qt::MatchExactly | Qt::MatchRecursive).isEmpty());
         QVERIFY(QFile::exists(received));
     }
 
+    // 在已選取的範圍內按右鍵，保留原本的多選
     void rightClickInsideSelectionKeepsIt()
     {
         click(row(QStringLiteral("alpha one")));
@@ -377,5 +406,6 @@ private slots:
     }
 };
 
+// 產生 main() 並執行所有測試案例
 QTEST_MAIN(TestMainWindow)
 #include "tst_mainwindow.moc"

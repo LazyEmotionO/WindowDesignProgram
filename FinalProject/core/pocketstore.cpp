@@ -1,3 +1,12 @@
+// ============================================================================
+// pocketstore.cpp：口袋資料模型的實作
+// ----------------------------------------------------------------------------
+// 分成兩部分：
+//   PocketItem：單一片段的 JSON 轉換、分組鍵、清單摘要
+//   PocketStore：片段清單的增刪改、存讀檔（JSON）與匯出 Markdown
+// 口袋檔（pocket.json）格式：
+//   { "format": "edgeflow-pocket", "version": 1, "items": [ 片段, 片段, ... ] }
+// ============================================================================
 #include "pocketstore.h"
 
 #include <QDir>
@@ -9,8 +18,10 @@
 #include <QSaveFile>
 #include <QUrl>
 
+// 匿名命名空間：只在本檔使用的輔助函式
 namespace {
 
+// 呼叫端有傳 error 指標時才寫入錯誤訊息（error 可以是 nullptr）
 QString setError(QString *error, const QString &message)
 {
     if (error)
@@ -18,6 +29,7 @@ QString setError(QString *error, const QString &message)
     return message;
 }
 
+// 把多行文字轉成 Markdown 引用區塊：每行前面加上「  > 」
 QString quoteLines(const QString &text)
 {
     QStringList lines = text.trimmed().split(QLatin1Char('\n'));
@@ -28,8 +40,9 @@ QString quoteLines(const QString &text)
 
 } // namespace
 
-// ---------------------------------------------------------------- PocketItem
+// ---------------------------------------------------------------- PocketItem（單一片段）
 
+// 把片段轉成 JSON 物件；時間用 ISO 8601（含毫秒）格式保存
 QJsonObject PocketItem::toJson() const
 {
     return QJsonObject{
@@ -51,6 +64,8 @@ QJsonObject PocketItem::toJson() const
     };
 }
 
+// 從 JSON 物件還原片段。缺少的欄位會得到空值，
+// 所以舊版口袋檔（沒有 originalFiles、receivedFrom）也能正常讀取。
 PocketItem PocketItem::fromJson(const QJsonObject &object)
 {
     PocketItem item;
@@ -73,6 +88,8 @@ PocketItem PocketItem::fromJson(const QJsonObject &object)
     return item;
 }
 
+// 分組鍵：有網址時依網址分組（去掉 # 後面的錨點，同一頁不同段落算同一組）；
+// 沒有網址時依「程式名稱 + 視窗標題」分組
 QString PocketItem::groupKey() const
 {
     if (!source.url.isEmpty()) {
@@ -83,6 +100,7 @@ QString PocketItem::groupKey() const
     return QStringLiteral("app:") + source.processName + QLatin1Char('|') + source.windowTitle;
 }
 
+// 群組標題：優先顯示視窗標題，其次網址，最後是程式名稱
 QString PocketItem::groupTitle() const
 {
     if (!source.windowTitle.isEmpty())
@@ -92,6 +110,7 @@ QString PocketItem::groupTitle() const
     return source.processName.isEmpty() ? QStringLiteral("未知來源") : source.processName;
 }
 
+// 清單上的一行摘要：圖片與檔案顯示檔名，文字則取前 maxChars 個字
 QString PocketItem::summary(int maxChars) const
 {
     if (kind == QLatin1String("image"))
@@ -102,17 +121,20 @@ QString PocketItem::summary(int maxChars) const
             names.append(QFileInfo(file).fileName());
         return QStringLiteral("[檔案] ") + names.join(QStringLiteral(", "));
     }
+    // simplified() 會把換行與連續空白合併成一個空格，讓摘要保持一行
     const QString simplified = text.simplified();
     return simplified.size() > maxChars ? simplified.left(maxChars) + QStringLiteral("…") : simplified;
 }
 
-// ---------------------------------------------------------------- PocketStore
+// ---------------------------------------------------------------- PocketStore（整個口袋）
 
 PocketStore::PocketStore(QObject *parent)
     : QObject(parent)
 {
 }
 
+// 依 ID 找片段，回傳指標；找不到回傳 nullptr。
+// 注意：指標在口袋內容變動後可能失效，不要長期保存。
 const PocketItem *PocketStore::find(const QString &id) const
 {
     for (const PocketItem &item : m_items) {
@@ -122,12 +144,14 @@ const PocketItem *PocketStore::find(const QString &id) const
     return nullptr;
 }
 
+// 新增片段到清單最後，並通知介面
 void PocketStore::add(const PocketItem &item)
 {
     m_items.append(item);
     emit changed();
 }
 
+// 刪除單一片段
 bool PocketStore::remove(const QString &id)
 {
     for (qsizetype i = 0; i < m_items.size(); ++i) {
@@ -140,6 +164,8 @@ bool PocketStore::remove(const QString &id)
     return false;
 }
 
+// 一次刪除多個片段：removeIf 一次掃過整個清單，最後只發出一次 changed()，
+// 避免介面重新整理很多次
 int PocketStore::removeItems(const QStringList &ids)
 {
     const qsizetype removed = m_items.removeIf([&ids](const PocketItem &item) { return ids.contains(item.id); });
@@ -148,6 +174,7 @@ int PocketStore::removeItems(const QStringList &ids)
     return int(removed);
 }
 
+// 清空口袋（本來就是空的就不發出通知）
 void PocketStore::clear()
 {
     if (m_items.isEmpty())
@@ -156,6 +183,7 @@ void PocketStore::clear()
     emit changed();
 }
 
+// 更新出處：UI Automation 在背景讀到網址後會呼叫這裡
 bool PocketStore::updateSource(const QString &id, const SourceInfo &source)
 {
     for (PocketItem &item : m_items) {
@@ -168,6 +196,7 @@ bool PocketStore::updateSource(const QString &id, const SourceInfo &source)
     return false;
 }
 
+// 把口袋存成 JSON 檔
 bool PocketStore::save(const QString &path, QString *error) const
 {
     QJsonArray array;
@@ -177,6 +206,9 @@ bool PocketStore::save(const QString &path, QString *error) const
                            {QStringLiteral("version"), 1},
                            {QStringLiteral("items"), array}};
 
+    // 資料夾不存在時先建立。
+    // QSaveFile 會先寫到暫存檔，commit() 成功才取代原檔，
+    // 所以寫到一半當機也不會把舊的口袋檔弄壞。
     QDir().mkpath(QFileInfo(path).absolutePath());
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly)) {
@@ -191,6 +223,7 @@ bool PocketStore::save(const QString &path, QString *error) const
     return true;
 }
 
+// 從 JSON 檔讀回口袋；格式不對時保留原本的內容並回報錯誤
 bool PocketStore::load(const QString &path, QString *error)
 {
     QFile file(path);
@@ -206,6 +239,7 @@ bool PocketStore::load(const QString &path, QString *error)
         setError(error, QStringLiteral("%1 不是 EdgeFlow 口袋檔（%2）").arg(path, parseError.errorString()));
         return false;
     }
+    // 先全部讀進暫存清單，成功後才取代目前的內容
     QList<PocketItem> items;
     for (const QJsonValue &value : root.value(QStringLiteral("items")).toArray())
         items.append(PocketItem::fromJson(value.toObject()));
@@ -217,7 +251,7 @@ bool PocketStore::load(const QString &path, QString *error)
 QString PocketStore::toMarkdown(const std::function<QString(const PocketItem &)> &imageLink,
                                 const std::function<QString(const PocketItem &, const QString &)> &fileLink) const
 {
-    // Keep groups in the order their first snippet was captured.
+    // 依出處分組，群組的順序 = 該組第一個片段的擷取順序
     QStringList order;
     QHash<QString, QList<const PocketItem *>> groups;
     for (const PocketItem &item : m_items) {
@@ -227,12 +261,14 @@ QString PocketStore::toMarkdown(const std::function<QString(const PocketItem &)>
         groups[key].append(&item);
     }
 
+    // Markdown 標題與匯出時間
     QString md;
     md += QStringLiteral("# EdgeFlow 口袋匯出\n\n");
     md += QStringLiteral("匯出時間：%1，共 %2 個片段\n")
               .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm")))
               .arg(m_items.size());
 
+    // 每個群組：二級標題是出處，下面列出來源網址或來源程式
     for (const QString &key : order) {
         const QList<const PocketItem *> &items = groups.value(key);
         const PocketItem &first = *items.first();
@@ -242,6 +278,7 @@ QString PocketStore::toMarkdown(const std::function<QString(const PocketItem &)>
         else if (!first.source.processName.isEmpty())
             md += QStringLiteral("來源程式：%1\n\n").arg(first.source.processName);
 
+        // 每個片段：時間 + 內容（圖片用 ![]()、檔案用連結、文字用引用區塊）
         for (const PocketItem *item : items) {
             md += QStringLiteral("- **%1**\n").arg(item->capturedAt.toString(QStringLiteral("HH:mm:ss")));
             if (item->kind == QLatin1String("image")) {
@@ -260,6 +297,7 @@ QString PocketStore::toMarkdown(const std::function<QString(const PocketItem &)>
     return md;
 }
 
+// 匯出 Markdown，並把圖片與檔案複製到 .md 旁邊，讓整個資料夾搬到別台電腦也能正常顯示
 bool PocketStore::exportMarkdown(const QString &path, QString *error) const
 {
     const QFileInfo target(path);
@@ -270,6 +308,7 @@ bool PocketStore::exportMarkdown(const QString &path, QString *error) const
         return false;
     }
 
+    // imageLink：把圖片複製到「<名稱>_images/」，回傳相對路徑給 Markdown 使用
     bool copyFailed = false;
     const auto imageLink = [&](const PocketItem &item) {
         const QString fileName = item.id + QLatin1Char('.') + QFileInfo(item.imagePath).suffix();
@@ -280,18 +319,20 @@ bool PocketStore::exportMarkdown(const QString &path, QString *error) const
             copyFailed = true;
         return imageDirName + QLatin1Char('/') + fileName;
     };
+    // fileLink：把檔案複製到「<名稱>_files/<片段ID>/」，回傳相對路徑
     const QString fileDirName = target.completeBaseName() + QStringLiteral("_files");
     const auto fileLink = [&](const PocketItem &item, const QString &file) {
         const QFileInfo info(file);
         const QString relative = fileDirName + QLatin1Char('/') + item.id + QLatin1Char('/') + info.fileName();
         if (!info.isFile())
-            return QUrl::fromLocalFile(file).toString(); // a folder: link to where it is
+            return QUrl::fromLocalFile(file).toString();  // 資料夾不複製，直接連到原本的位置
         baseDir.mkpath(fileDirName + QLatin1Char('/') + item.id);
         QFile::remove(baseDir.filePath(relative));
         if (!QFile::copy(file, baseDir.filePath(relative)))
             copyFailed = true;
         return relative;
     };
+    // 產生 Markdown（過程中會呼叫上面兩個 lambda 複製圖片與檔案），再寫入檔案
     const QString markdown = toMarkdown(imageLink, fileLink);
 
     QSaveFile file(path);

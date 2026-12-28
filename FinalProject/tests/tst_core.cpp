@@ -1,3 +1,13 @@
+// ============================================================================
+// tst_core.cpp：核心層的單元測試（QtTest）
+// ----------------------------------------------------------------------------
+// 測試 core/ 底下的模組，不需要真實的螢幕或網路：
+//   CF_HTML 解析、外側邊緣計算、傳輸封包編解碼、口袋存讀與匯出、
+//   檔案複本與預覽、拖放資料整理、本機 127.0.0.1 上的實際傳輸。
+// QtTest 的用法：private slots 裡的每個函式就是一個測試案例，
+// QCOMPARE / QVERIFY 檢查結果，失敗時會印出位置與實際值。
+// 建置 tests/tests.pro 後執行 tst_core.exe 即可。
+// ============================================================================
 #include "cfhtml.h"
 #include "edgegeometry.h"
 #include "filestore.h"
@@ -27,9 +37,10 @@
 
 #include <memory>
 
+// 匿名命名空間：測試用的輔助函式
 namespace {
 
-// Builds a CF_HTML payload the way browsers do, with correct byte offsets.
+// 依照瀏覽器的方式組出 CF_HTML 資料，標頭中的位元組位移都是正確的
 QByteArray makeCfHtml(const QByteArray &fragment, const QByteArray &sourceUrl)
 {
     const QByteArray prefix = "<html><body>\r\n<!--StartFragment-->";
@@ -38,7 +49,7 @@ QByteArray makeCfHtml(const QByteArray &fragment, const QByteArray &sourceUrl)
     if (!sourceUrl.isEmpty())
         header += "SourceURL:" + sourceUrl + "\r\n";
     const auto pad = [](qsizetype v) { return QByteArray::number(v).rightJustified(10, '0'); };
-    const qsizetype headerSize = header.size() - 8 + 40; // four %n placeholders become 10 digits each
+    const qsizetype headerSize = header.size() - 8 + 40;  // 四個 %n 佔位符（各 2 字元）會換成 10 位數字
     const qsizetype startHtml = headerSize;
     const qsizetype startFragment = startHtml + prefix.size();
     const qsizetype endFragment = startFragment + fragment.size();
@@ -50,6 +61,7 @@ QByteArray makeCfHtml(const QByteArray &fragment, const QByteArray &sourceUrl)
     return header + prefix + fragment + suffix;
 }
 
+// Qt 在 Windows 上讀取 HTML Format 的 MIME 類型
 QString windowsHtmlMime()
 {
     return windowsMimeType("HTML Format");
@@ -57,12 +69,14 @@ QString windowsHtmlMime()
 
 } // namespace
 
+// 測試類別：每個 private slot 是一個測試案例
 class TestCore : public QObject
 {
     Q_OBJECT
 
 private slots:
-    // ---- CF_HTML -------------------------------------------------------
+    // ---- CF_HTML 解析 ----------------------------------------------------
+    // 讀得到 SourceURL 與選取的片段
     void cfHtmlReadsSourceUrlAndFragment()
     {
         const QByteArray raw = makeCfHtml("<b>重點段落</b>", "https://example.com/article?id=7");
@@ -72,6 +86,7 @@ private slots:
         QCOMPARE(parsed.fragment, QStringLiteral("<b>重點段落</b>"));
     }
 
+    // 沒有 SourceURL 時仍然取得片段
     void cfHtmlWithoutSourceUrlStillGivesFragment()
     {
         const CfHtml parsed = parseCfHtml(makeCfHtml("plain", QByteArray()));
@@ -80,21 +95,24 @@ private slots:
         QCOMPARE(parsed.fragment, QStringLiteral("plain"));
     }
 
+    // 位移錯誤時改用 <!--StartFragment--> 標記
     void cfHtmlFallsBackToMarkersWhenOffsetsAreWrong()
     {
         QByteArray raw = makeCfHtml("abc", "https://x.test/");
-        raw.replace("StartFragment:", "StartFragment:9"); // corrupt the offset
+        raw.replace("StartFragment:", "StartFragment:9");  // 故意破壞位移
         const CfHtml parsed = parseCfHtml(raw);
         QCOMPARE(parsed.fragment, QStringLiteral("abc"));
     }
 
+    // 不是 CF_HTML 的資料判為無效
     void cfHtmlRejectsNonCfHtml()
     {
         QVERIFY(!parseCfHtml("<html>no header</html>").valid);
         QVERIFY(!parseCfHtml(QByteArray()).valid);
     }
 
-    // ---- Edge geometry ------------------------------------------------
+    // ---- 外側邊緣計算 ----------------------------------------------------
+    // 單一螢幕：左右邊緣都是整條
     void singleScreenHasFullHeightEdges()
     {
         const QList<QRect> screens{QRect(0, 0, 1920, 1080)};
@@ -102,6 +120,7 @@ private slots:
         QCOMPARE(outerEdgeSegments(screens, ScreenEdge::Right, 2), QList<QRect>{QRect(1918, 0, 2, 1080)});
     }
 
+    // 左右並排、高度相同：相接的內側邊緣不放感應條
     void sideBySideScreensShareNoInnerEdge()
     {
         const QList<QRect> screens{QRect(0, 0, 1920, 1080), QRect(1920, 0, 1920, 1080)};
@@ -109,9 +128,10 @@ private slots:
         QCOMPARE(outerEdgeSegments(screens, ScreenEdge::Right, 2), QList<QRect>{QRect(3838, 0, 2, 1080)});
     }
 
+    // 並排但高度位置不同：內側邊緣沒被貼住的那一段仍是外側邊緣
     void offsetScreensExposePartOfTheInnerEdge()
     {
-        // The layout on the development machine: 2560x1440 on the left, 1920x1080 to the right, 148 px lower.
+        // 實際的雙螢幕配置：左邊 2560x1440，右邊 1920x1080 且低 148 像素
         const QList<QRect> screens{QRect(0, 0, 2560, 1440), QRect(2560, 148, 1920, 1080)};
         const QList<QRect> right = outerEdgeSegments(screens, ScreenEdge::Right, 2);
         QCOMPARE(right.size(), 3);
@@ -119,9 +139,10 @@ private slots:
         QVERIFY(right.contains(QRect(2558, 1228, 2, 212)));
         QVERIFY(right.contains(QRect(4478, 148, 2, 1080)));
         const QList<QRect> rightLong = outerEdgeSegments(screens, ScreenEdge::Right, 2, 200);
-        QCOMPARE(rightLong.size(), 2); // the 148 px sliver is dropped
+        QCOMPARE(rightLong.size(), 2);  // 148 像素的碎段被忽略
     }
 
+    // 上下堆疊：兩個螢幕都保有完整的左右邊緣
     void stackedScreensBothKeepSideEdges()
     {
         const QList<QRect> screens{QRect(0, 0, 1920, 1080), QRect(0, 1080, 1920, 1080)};
@@ -129,7 +150,8 @@ private slots:
         QCOMPARE(outerEdgeSegments(screens, ScreenEdge::Right, 1).size(), 2);
     }
 
-    // ---- Transfer protocol --------------------------------------------
+    // ---- 傳輸封包 --------------------------------------------------------
+    // 一次只餵一個位元組也能正確解出標頭與內容（模擬網路資料分段到達）
     void frameRoundTripByteByByte()
     {
         TransferHeader header;
@@ -153,6 +175,7 @@ private slots:
         QCOMPARE(collected, payload);
     }
 
+    // 開頭不是 "EDGF" 的資料被拒絕
     void frameRejectsBadMagic()
     {
         FrameDecoder decoder;
@@ -160,6 +183,7 @@ private slots:
         QVERIFY(!decoder.errorString().isEmpty());
     }
 
+    // 收到的內容比標頭宣告的多時被拒絕
     void frameRejectsMoreDataThanAnnounced()
     {
         TransferHeader header;
@@ -169,6 +193,7 @@ private slots:
         QVERIFY(!decoder.feed(encodeFrameHeader(header) + "abcd"));
     }
 
+    // 標頭長度超過上限時被拒絕
     void frameRejectsHugeHeader()
     {
         QByteArray bad = "EDGF";
@@ -177,7 +202,8 @@ private slots:
         QVERIFY(!decoder.feed(bad));
     }
 
-    // ---- Pocket store --------------------------------------------------
+    // ---- 口袋資料 --------------------------------------------------------
+    // 存檔後讀回，內容與出處都相同
     void pocketSaveLoadRoundTrip()
     {
         QTemporaryDir dir;
@@ -195,6 +221,7 @@ private slots:
         QCOMPARE(loaded.items().at(1).source.processName, QStringLiteral("notepad.exe"));
     }
 
+    // 匯出 Markdown 時依出處分組
     void markdownGroupsBySource()
     {
         PocketStore store;
@@ -202,11 +229,12 @@ private slots:
         store.add(makeItem(QStringLiteral("2"), QStringLiteral("乙"), QString()));
         store.add(makeItem(QStringLiteral("3"), QStringLiteral("丙"), QStringLiteral("https://a.test/page#y")));
         const QString md = store.toMarkdown();
-        QCOMPARE(md.count(QStringLiteral("\n## ")), 2); // same page = one group, notepad = another
+        QCOMPARE(md.count(QStringLiteral("\n## ")), 2);  // 同一網頁算一組、記事本另一組
         QVERIFY(md.indexOf(QStringLiteral("甲")) < md.indexOf(QStringLiteral("丙")));
         QVERIFY(md.contains(QStringLiteral("https://a.test/page")));
     }
 
+    // 匯出 Markdown 時圖片複製到 <名稱>_images/ 並使用相對連結
     void markdownExportCopiesImages()
     {
         QTemporaryDir dir;
@@ -227,6 +255,7 @@ private slots:
         QVERIFY(QString::fromUtf8(md.readAll()).contains(QStringLiteral("](notes_images/img.png)")));
     }
 
+    // 匯出 Markdown 時檔案複製到 <名稱>_files/ 並使用相對連結
     void markdownExportCopiesFiles()
     {
         QTemporaryDir dir;
@@ -251,6 +280,7 @@ private slots:
         QVERIFY(QString::fromUtf8(md.readAll()).contains(QStringLiteral("](notes_files/f1/報告.txt)")));
     }
 
+    // 片段的「原始位置」可以存檔與讀回
     void pocketItemKeepsOriginalFileLocation()
     {
         PocketItem item = makeItem(QStringLiteral("f"), QString(), QString());
@@ -260,7 +290,8 @@ private slots:
         QCOMPARE(PocketItem::fromJson(item.toJson()).originalFiles, item.originalFiles);
     }
 
-    // ---- Keeping file content in the pocket -----------------------------
+    // ---- 檔案完整保存與預覽 ----------------------------------------------
+    // 建立測試用的檔案（資料夾不存在時一併建立），成功時回傳路徑
     static QString writeFile(const QString &path, const QByteArray &bytes)
     {
         QDir().mkpath(QFileInfo(path).absolutePath());
@@ -270,6 +301,7 @@ private slots:
         return path;
     }
 
+    // 複本與原檔內容完全相同，刪掉原檔後複本仍然存在
     void copiedFilesAreIdenticalAndSurviveTheOriginal()
     {
         QTemporaryDir dir;
@@ -288,6 +320,7 @@ private slots:
         QCOMPARE(copy.readAll(), bytes);
     }
 
+    // 不同資料夾的同名檔案會得到不同的複本名稱
     void sameNamedFilesGetDistinctCopies()
     {
         QTemporaryDir dir;
@@ -301,6 +334,7 @@ private slots:
         QCOMPARE(second.readAll(), QByteArray("second"));
     }
 
+    // 資料夾與超過大小上限的檔案不複製，保留原路徑並回報原因
     void foldersAndOversizedFilesStayInPlace()
     {
         QTemporaryDir dir;
@@ -310,12 +344,13 @@ private slots:
         const QString big = writeFile(dir.filePath(QStringLiteral("big.bin")), QByteArray(100, 'y'));
         const CopyResult result = copyFilesInto({folder, small, big}, dir.filePath(QStringLiteral("pocket")), 50);
         QCOMPARE(result.stored.size(), 3);
-        QCOMPARE(result.stored.at(0), folder); // a folder is kept by reference
+        QCOMPARE(result.stored.at(0), folder);  // 資料夾只記錄原路徑
         QVERIFY(result.stored.at(1) != small); // copied
-        QCOMPARE(result.stored.at(2), big);    // over the limit: kept by reference
+        QCOMPARE(result.stored.at(2), big);  // 超過上限：只記錄原路徑
         QCOMPARE(result.skipped.size(), 2);
     }
 
+    // 預覽能正確解碼 UTF-8 與 UTF-16（有 BOM）的中文文字
     void previewDecodesUtf8AndUtf16Text()
     {
         QTemporaryDir dir;
@@ -331,6 +366,7 @@ private slots:
         QCOMPARE(preview.text, QStringLiteral("名稱,數量"));
     }
 
+    // 含 0 位元組的檔案不當成文字；過長的文字只讀開頭；圖片與不存在的檔案判斷正確
     void previewTreatsBinaryAsBinaryAndTruncatesLongText()
     {
         QTemporaryDir dir;
@@ -351,6 +387,7 @@ private slots:
         QVERIFY(!previewFile(dir.filePath(QStringLiteral("missing.txt"))).exists);
     }
 
+    // 程式檔（exe、bat）被認出來，一般文件不會
     void runnableFilesAreRecognised()
     {
         QVERIFY(isRunnableFile(QStringLiteral("C:/x/setup.EXE")));
@@ -358,7 +395,8 @@ private slots:
         QVERIFY(!isRunnableFile(QStringLiteral("report.pdf")));
     }
 
-    // ---- Drop data extraction -----------------------------------------
+    // ---- 拖放資料整理 ----------------------------------------------------
+    // 有 HTML Format 時使用其中的 SourceURL 當來源網址
     void extractPrefersCfHtmlSourceUrl()
     {
         QMimeData mime;
@@ -370,6 +408,7 @@ private slots:
         QCOMPARE(c.urlMethod, QStringLiteral("cf_html"));
     }
 
+    // 檔案總管拖出的本機檔案整理成檔案清單
     void extractLocalFiles()
     {
         QTemporaryDir dir;
@@ -384,6 +423,7 @@ private slots:
         QCOMPARE(c.files, QStringList{file});
     }
 
+    // 只有圖片資料時整理成圖片
     void extractImage()
     {
         QImage image(2, 2, QImage::Format_RGB32);
@@ -393,9 +433,10 @@ private slots:
         QCOMPARE(extractContent(mime).kind, QStringLiteral("image"));
     }
 
+    // 從瀏覽器「複製圖片」：雖然附帶網址，仍然當成圖片
     void extractCopiedWebImageIsImage()
     {
-        // "Copy image" in a browser puts the bitmap plus the image's web address on the clipboard.
+        // 瀏覽器的「複製圖片」會把圖片和圖片的網址一起放進剪貼簿
         QImage image(3, 3, QImage::Format_RGB32);
         image.fill(Qt::green);
         QMimeData mime;
@@ -404,6 +445,7 @@ private slots:
         QCOMPARE(extractContent(mime).kind, QStringLiteral("image"));
     }
 
+    // 依副檔名認出圖片檔（不分大小寫）
     void imageFilesAreRecognisedByExtension()
     {
         QVERIFY(isImageFile(QStringLiteral("C:/x/截圖.PNG")));
@@ -412,6 +454,7 @@ private slots:
         QVERIFY(!isImageFile(QStringLiteral("noextension")));
     }
 
+    // 一次刪除多個片段：只刪指定的，而且只發出一次 changed()
     void removeItemsDeletesOnlyListedItemsOnce()
     {
         PocketStore store;
@@ -426,11 +469,11 @@ private slots:
         QCOMPARE(changed.count(), 1);
     }
 
+    // 複製圖片到剪貼簿時只放圖片；拖曳時另外附上檔案
     void copiedImageIsPictureOnly()
     {
-        // On the clipboard a picture must be offered without a file, or Word/PowerPoint
-        // may paste a file object instead of the image. A drag also carries the file
-        // so Explorer can accept it.
+        // 剪貼簿上的圖片不能附檔案，否則 Word / PowerPoint 可能貼成「檔案物件」而不是圖片。
+        // 拖曳時則要附上檔案，檔案總管才能接收。
         QTemporaryDir dir;
         QImage image(5, 4, QImage::Format_RGB32);
         image.fill(Qt::darkCyan);
@@ -450,6 +493,7 @@ private slots:
         QCOMPARE(drag->urls(), QList<QUrl>{QUrl::fromLocalFile(path)});
     }
 
+    // 複製文字時保留 HTML 格式
     void copiedTextKeepsFormatting()
     {
         PocketItem item = makeItem(QStringLiteral("t"), QStringLiteral("粗體文字"), QString());
@@ -460,6 +504,7 @@ private slots:
         QVERIFY(clip->html().contains(QStringLiteral("<b>")));
     }
 
+    // 複製檔案時放成檔案清單
     void copiedFilesAreAFileList()
     {
         PocketItem item = makeItem(QStringLiteral("f"), QString(), QString());
@@ -470,6 +515,7 @@ private slots:
         QVERIFY(!clip->hasImage());
     }
 
+    // 只有 HTML 時，從 HTML 轉出純文字
     void extractHtmlFallsBackToPlainText()
     {
         QMimeData mime;
@@ -479,6 +525,7 @@ private slots:
         QCOMPARE(c.text.trimmed(), QStringLiteral("Hello world"));
     }
 
+    // 傳輸標頭的出處欄位可以正確編碼與解碼
     void transferHeaderCarriesSource()
     {
         TransferHeader header;
@@ -499,9 +546,10 @@ private slots:
         QCOMPARE(decoder.header().capturedAt, header.capturedAt);
     }
 
+    // 舊版標頭（沒有出處欄位）仍然可以解碼
     void transferHeaderWithoutSourceStaysCompatible()
     {
-        // A header from an older EdgeFlow has no "source" object at all.
+        // 舊版 EdgeFlow 的標頭完全沒有 "source" 物件
         const QByteArray json = R"({"v":1,"kind":"text","name":"","mime":"text/plain","size":2,"sha256":"","senderId":"x","senderName":"Old"})";
         QByteArray frame("EDGF");
         char length[4];
@@ -517,6 +565,7 @@ private slots:
         QCOMPARE(decoder.header().senderName, QStringLiteral("Old"));
     }
 
+    // 片段的「傳送自」可以存檔與讀回
     void pocketItemKeepsWhoSentIt()
     {
         PocketItem item = makeItem(QStringLiteral("r"), QStringLiteral("收到的"), QStringLiteral("https://a.test/p"));
@@ -525,10 +574,10 @@ private slots:
         QVERIFY(PocketItem::fromJson(makeItem(QStringLiteral("n"), QStringLiteral("x"), QString()).toJson()).receivedFrom.isEmpty());
     }
 
+    // 從口袋拖出或複製的資料帶有片段 ID；其他程式的資料沒有
     void pocketDataNamesItsPocketItem()
     {
-        // Dragging or copying a snippet out of the pocket must keep a link to it, so
-        // sending it on can use the provenance stored with the snippet.
+        // 從口袋拖出或複製的片段必須記得自己是哪一筆，之後再傳送時才能沿用片段記錄的出處
         PocketItem item = makeItem(QStringLiteral("item-42"), QStringLiteral("片段"), QStringLiteral("https://a.test/p"));
         for (const MimePurpose purpose : {MimePurpose::Drag, MimePurpose::Clipboard}) {
             std::unique_ptr<QMimeData> mime(createMimeData(item, purpose));
@@ -539,7 +588,8 @@ private slots:
         QVERIFY(extractContent(foreign).pocketItemId.isEmpty());
     }
 
-    // ---- Peer service over loopback -----------------------------------
+    // ---- 區網傳輸（在本機 127.0.0.1 上實際傳送）--------------------------
+    // 傳送檔案時，出處跟著送到接收端
     void transferDeliversSourceToReceiver()
     {
         QTemporaryDir dir;
@@ -569,6 +619,7 @@ private slots:
         QCOMPARE(item.header.sourceProcess, QStringLiteral("WINWORD.EXE"));
     }
 
+    // 本機 IP 清單都是 IPv4，而且不是 127.0.0.1
     void localAddressesAreUsableIPv4()
     {
         for (const QString &text : PeerService::localIPv4Addresses()) {
@@ -578,10 +629,11 @@ private slots:
         }
     }
 
+    // 慢速網路：總時間超過逾時設定，但一直有進度，就不能被中斷
     void slowTransferIsNotCutOffWhileItProgresses()
     {
-        // Wi-Fi is far slower than loopback: a big file may take minutes. Only a stall
-        // (no progress for sendIdleTimeoutMs) may fail the transfer, not its total time.
+        // Wi-Fi 比本機慢得多，大檔案可能要傳好幾分鐘。只有「停滯」（超過 sendIdleTimeoutMs 沒有進度）
+        // 才能判定失敗，總時間長短不算。
         QTemporaryDir dir;
         PeerServiceOptions a = loopbackOptions(QStringLiteral("A"), 45621, 45629, dir.filePath(QStringLiteral("a")));
         a.sendIdleTimeoutMs = 1000;
@@ -589,7 +641,7 @@ private slots:
         QString error;
         QVERIFY2(sender.start(&error), qPrintable(error));
         SlowReceiver receiver;
-        QVERIFY(receiver.start(45621, 2 * 1024 * 1024, 100)); // a slow link: a few MB/s
+        QVERIFY(receiver.start(45621, 2 * 1024 * 1024, 100));  // 模擬慢速網路：每秒只有幾 MB
         QTRY_VERIFY_WITH_TIMEOUT(!sender.peers().isEmpty(), 3000);
 
         QSignalSpy finished(&sender, &PeerService::sendFinished);
@@ -604,6 +656,7 @@ private slots:
                  "the transfer should have lasted longer than the idle timeout");
     }
 
+    // 對方連上後完全不讀資料：超過沒有進度的時間限制就判定逾時
     void stalledTransferFailsAfterIdleTimeout()
     {
         QTemporaryDir dir;
@@ -613,7 +666,7 @@ private slots:
         QString error;
         QVERIFY2(sender.start(&error), qPrintable(error));
         SlowReceiver receiver;
-        QVERIFY(receiver.start(45623, 64 * 1024, 0)); // accepts, then never reads or replies
+        QVERIFY(receiver.start(45623, 64 * 1024, 0));  // 接受連線後完全不讀、不回覆
         QTRY_VERIFY_WITH_TIMEOUT(!sender.peers().isEmpty(), 3000);
 
         QSignalSpy finished(&sender, &PeerService::sendFinished);
@@ -626,6 +679,7 @@ private slots:
         QVERIFY2(finished.first().at(4).toString().contains(QStringLiteral("逾時")), qPrintable(finished.first().at(4).toString()));
     }
 
+    // 基本傳輸：雙方互相找到，256 KB 隨機資料完整送達並存檔
     void peerLoopbackTransfer()
     {
         QTemporaryDir dir;
@@ -656,7 +710,9 @@ private slots:
         QCOMPARE(saved.readAll(), payload);
     }
 
+// 以下是測試用的輔助函式與類別
 private:
+    // 建立測試用的片段：有網址時模擬來自 Chrome，沒有時模擬來自記事本
     static PocketItem makeItem(const QString &id, const QString &text, const QString &url)
     {
         PocketItem item;
@@ -671,8 +727,8 @@ private:
         return item;
     }
 
-    // A stand-in receiver on 127.0.0.1 that announces itself to `sender` and then
-    // reads `chunk` bytes every `everyMs` (0 = never reads, never replies).
+    // 模擬的接收端：在 127.0.0.1 上向傳送端宣告自己，之後每 everyMs 毫秒讀 chunk 個位元組
+    // （everyMs 為 0 時完全不讀也不回覆，用來模擬停滯）
     struct SlowReceiver
     {
         QTcpServer server;
@@ -709,6 +765,7 @@ private:
         }
     };
 
+    // 本機測試用的 PeerService 設定：只綁定 127.0.0.1，直接把 hello 送給對方的探索埠
     static PeerServiceOptions loopbackOptions(const QString &name, quint16 port, quint16 targetPort, const QString &dir)
     {
         PeerServiceOptions o;
@@ -722,5 +779,6 @@ private:
     }
 };
 
+// QTEST_MAIN 產生 main()，執行所有測試案例；moc 檔提供 Q_OBJECT 需要的程式碼
 QTEST_MAIN(TestCore)
 #include "tst_core.moc"
