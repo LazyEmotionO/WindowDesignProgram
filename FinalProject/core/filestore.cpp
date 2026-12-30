@@ -47,6 +47,9 @@ QString decodeText(const QByteArray &bytes)
 // 用檔案開頭的位元組判斷是不是文字檔
 bool looksLikeText(const QByteArray &head, const QMimeType &mime)
 {
+    // PDF 開頭常常是看得懂的英文字，但後面都是壓縮資料，當成文字顯示會變成亂碼
+    if (head.startsWith("%PDF-"))
+        return false;
     if (QStringConverter::encodingForData(head))
         return true;  // UTF-16/32 文字本來就含有 0 位元組，但有 BOM 可以認出來
     // 含有 0 位元組的幾乎都是二進位檔（圖片、壓縮檔、執行檔）

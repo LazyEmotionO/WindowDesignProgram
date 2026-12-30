@@ -44,7 +44,10 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMimeData>
+#include <QPainter>
+#include <QPixmap>
 #include <QScreen>
+#include <QSettings>
 #include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
@@ -65,6 +68,11 @@ namespace {
 
 constexpr int kStripThickness = 2;  // 感應條待命時的厚度（邏輯像素）
 constexpr int kMinEdgeLength = 200;  // 比 200 邏輯像素短的邊緣不放感應條
+const QString kReceiveAlertKey = QStringLiteral("receiveAlert");  // settings.ini 中「收到內容時跳出提醒」的欄位名稱
+const QString kPreviewScheme = QStringLiteral("edgeflow-preview");  // 預覽區「再試一次」連結使用的自訂網址開頭
+const QString kPrepareOfficeKey = QStringLiteral("prepareOfficePreview");  // settings.ini 中「收到 Word、PPT 時先準備預覽」的欄位名稱
+const QString kKnownSendersKey = QStringLiteral("knownSenders");  // settings.ini 中「點開過的電腦」清單（名稱|IP）
+constexpr int kTrayRecentMs = 30000;  // Windows 通知出現後 30 秒內點，才直接開啟檔案
 constexpr int kIdRole = Qt::UserRole;  // 清單項目中存放 ID 的資料角色（Qt::UserRole 是自訂資料的起始編號）
 
 // PocketTree：口袋的片段清單，繼承 QTreeWidget 並加上兩個功能：
@@ -193,7 +201,7 @@ QString filePreviewHtml(const QString &path)
         html += QStringLiteral("<pre style=\"white-space: pre-wrap\">%1</pre>").arg(preview.text.toHtmlEscaped());
         if (preview.truncated)
             html += QStringLiteral("<p style=\"color:gray\">（檔案較大，只顯示開頭部分；完整內容請按「開啟檔案」）</p>");
-    } else {
+    } else if (!PdfPreview::isPdf(path) && PdfPreview::officeApp(path).isEmpty()) {  // PDF、Word、PowerPoint 由 MainWindow 接著顯示
         html += QStringLiteral("<p style=\"color:gray\">這種檔案無法在這裡預覽，內容已完整保存，可以按「開啟檔案」用預設程式開啟。</p>");
     }
     return html;
@@ -209,6 +217,78 @@ QString methodLabel(const QString &method)
     if (method == QLatin1String("link"))
         return QStringLiteral("拖曳的連結本身");
     return QStringLiteral("無（僅記錄視窗標題）");
+}
+
+// 文字全部都是網址時，回傳這些網址；只要夾雜其他文字就回傳空清單
+QList<QUrl> linksIn(const QString &text)
+{
+    // simplified() 把換行與連續空白都變成一個空格，再用空格切開，每一段檢查一次
+    const QStringList parts = text.simplified().split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    QList<QUrl> links;
+    for (const QString &part : parts) {
+        const QUrl url(part);
+        const bool isWeb = url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https");
+        if (!isWeb || url.host().isEmpty())
+            return {};
+        links.append(url);
+    }
+    return links;
+}
+
+// 通知上對網址的說明；不是網址就回傳空字串
+//   一個網址：        「網址：tw.news.yahoo.com」
+//   多個、同一個網站：「3 個網址：tw.news.yahoo.com」
+//   多個、不同網站：  「3 個網址：tw.news.yahoo.com 等」（顯示第一個網站）
+QString describeLinks(const QString &text)
+{
+    const QList<QUrl> links = linksIn(text);
+    if (links.isEmpty())
+        return QString();
+    const QString first = links.first().host();
+    if (links.size() == 1)
+        return QStringLiteral("網址：%1").arg(first);
+    const bool sameSite = std::all_of(links.cbegin(), links.cend(), [&first](const QUrl &url) { return url.host() == first; });
+    return QStringLiteral("%1 個網址：%2%3").arg(links.size()).arg(first, sameSite ? QString() : QStringLiteral(" 等"));
+}
+
+// 點通知時可以直接開啟的東西：單一個 PDF、Word、PowerPoint 檔，或單一個網址。
+// 其他一律回傳空網址，改成開口袋。用「允許清單」的方式判斷，程式檔與沒列到的類型都不會被直接開啟
+QUrl directOpenTarget(const PocketItem &item)
+{
+    if (item.kind == QLatin1String("text")) {
+        const QList<QUrl> links = linksIn(item.text);
+        return links.size() == 1 ? links.first() : QUrl();
+    }
+    if (item.kind != QLatin1String("files") || item.files.size() != 1)
+        return QUrl();
+    const QString path = item.files.first();
+    // PDF 要副檔名與內容都符合：系統是依副檔名決定用什麼程式開啟的
+    const bool pdf = QFileInfo(path).suffix().compare(QLatin1String("pdf"), Qt::CaseInsensitive) == 0 && PdfPreview::isPdf(path);
+    return pdf || !PdfPreview::officeApp(path).isEmpty() ? QUrl::fromLocalFile(path) : QUrl();
+}
+
+// 記住「認識的電腦」用的字串：名稱與 IP 都相同才算同一台
+QString senderKey(const QString &name, const QString &address)
+{
+    return name.simplified() + QLatin1Char('|') + address;
+}
+
+// 重要程度的圓點圖示：重要 = 紅色實心、不急 = 灰色空心、普通 = 黃色（只用在選單，清單上不顯示）
+QIcon importanceIcon(int importance)
+{
+    QPixmap pixmap(32, 32);
+    pixmap.fill(Qt::transparent);
+    QPainter painter(&pixmap);
+    painter.setRenderHint(QPainter::Antialiasing);
+    if (importance < 0) {
+        painter.setPen(QPen(QColor(0x8A, 0x8F, 0x94), 4));
+        painter.setBrush(Qt::NoBrush);
+    } else {
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(importance > 0 ? QColor(0xE5, 0x39, 0x35) : QColor(0xF2, 0xB7, 0x05));
+    }
+    painter.drawEllipse(QRectF(6, 6, 20, 20));
+    return QIcon(pixmap);
 }
 
 // 把拖放內容整理成 JSON（只寫進測試紀錄，文字只保留前 200 字）
@@ -228,6 +308,8 @@ QJsonObject contentToJson(const ExtractedContent &content)
 MainWindow::MainWindow(const AppOptions &options, QWidget *parent)
     : QMainWindow(parent)
     , m_options(options)
+    , m_pdfPreview(this)
+    , m_officePreview(this)
 {
     setWindowTitle(tr("EdgeFlow 口袋"));
     resize(1000, 640);
@@ -385,6 +467,42 @@ void MainWindow::createActions()
     m_actStrips->setStatusTip(tr("開啟或關閉螢幕左右邊緣的感應條"));
     connect(m_actStrips, &QAction::toggled, this, &MainWindow::setStripsEnabled);
 
+    // 重要程度：三個動作放在同一個子選單，Ctrl+1 / 2 / 3 也可以設定
+    m_importanceMenu = new QMenu(tr("重要程度(&I)"), this);
+    const auto addImportance = [this](int value, const QString &text, Qt::Key key) {
+        auto *act = new QAction(importanceIcon(value), text, this);
+        act->setData(value);
+        act->setCheckable(true);
+        act->setShortcut(QKeySequence(Qt::CTRL | key));
+        act->setStatusTip(tr("設定選取片段的重要程度；重要的會排到清單最上面"));
+        connect(act, &QAction::triggered, this, [this, value] { setSelectedImportance(value); });
+        m_importanceMenu->addAction(act);
+        m_importanceActions.append(act);
+    };
+    addImportance(1, tr("重要"), Qt::Key_1);
+    addImportance(0, tr("普通"), Qt::Key_2);
+    addImportance(-1, tr("不急"), Qt::Key_3);
+
+    // 收到內容時跳出提醒：預設開啟。每次切換都寫進 settings.ini，下次啟動沿用
+    m_actReceiveAlert = new QAction(style()->standardIcon(QStyle::SP_MessageBoxInformation), tr("收到內容時跳出提醒(&N)"), this);
+    m_actReceiveAlert->setCheckable(true);
+    m_actReceiveAlert->setChecked(QSettings(settingsPath(), QSettings::IniFormat).value(kReceiveAlertKey, true).toBool());
+    m_actReceiveAlert->setStatusTip(tr("其他電腦傳東西進來時，跳出 Windows 通知；關閉後仍會接收，只是不跳提醒"));
+    connect(m_actReceiveAlert, &QAction::toggled, this, [this](bool enabled) {
+        QSettings(settingsPath(), QSettings::IniFormat).setValue(kReceiveAlertKey, enabled);
+        statusBar()->showMessage(enabled ? tr("已開啟收到內容的提醒") : tr("已關閉收到內容的提醒（仍會接收）"), 4000);
+    });
+
+    // 收到 Word、PPT 時先準備預覽：預設關閉。開啟後，別人傳來的檔案不用點就會自動用 Office 打開，
+    // 而傳送目前沒有配對確認，所以要由使用者自己決定（PDF 不經過 Office，一律先準備）
+    m_actPrepareOffice = new QAction(tr("收到 Word、PPT 時先準備預覽(&W)"), this);
+    m_actPrepareOffice->setCheckable(true);
+    m_actPrepareOffice->setChecked(QSettings(settingsPath(), QSettings::IniFormat).value(kPrepareOfficeKey, false).toBool());
+    m_actPrepareOffice->setStatusTip(tr("檔案一到就在背景用 Office 轉好，點開時不用等；請只在信任的網路使用"));
+    connect(m_actPrepareOffice, &QAction::toggled, this, [this](bool enabled) {
+        QSettings(settingsPath(), QSettings::IniFormat).setValue(kPrepareOfficeKey, enabled);
+    });
+
     m_actAbout = new QAction(themedIcon(QIcon::ThemeIcon::HelpAbout, QStyle::SP_MessageBoxInformation), tr("關於 EdgeFlow"), this);
     connect(m_actAbout, &QAction::triggered, this, &MainWindow::about);
 }
@@ -402,6 +520,7 @@ void MainWindow::createMenus()
     QMenu *edit = menuBar()->addMenu(tr("編輯(&E)"));
     edit->addAction(m_actCopy);
     edit->addAction(m_actCaptureClipboard);
+    edit->addMenu(m_importanceMenu);
     edit->addSeparator();
     edit->addAction(m_actDelete);
     edit->addAction(m_actClear);
@@ -410,6 +529,9 @@ void MainWindow::createMenus()
     transfer->addAction(m_actSendClipboard);
     transfer->addAction(m_actSend);
     transfer->addAction(m_actRefreshPeers);
+    transfer->addSeparator();
+    transfer->addAction(m_actReceiveAlert);
+    transfer->addAction(m_actPrepareOffice);
 
     m_viewMenu = menuBar()->addMenu(tr("檢視(&V)"));
     m_viewMenu->addAction(m_actStrips);
@@ -435,6 +557,7 @@ void MainWindow::createToolBar()
     bar->addAction(m_actRefreshPeers);
     bar->addSeparator();
     bar->addAction(m_actStrips);
+    bar->addAction(m_actReceiveAlert);
 }
 
 // 中央區域：左邊是片段清單（PocketTree），右邊是預覽（QTextBrowser），
@@ -485,17 +608,43 @@ void MainWindow::createCentralWidget()
         QMenu menu(this);
         menu.addAction(m_actCopy);
         menu.addAction(m_actSend);
+        menu.addMenu(m_importanceMenu);
         menu.addSeparator();
         menu.addAction(m_actDelete);
         menu.exec(m_tree->viewport()->mapToGlobal(pos));
     });
 
-    // 預覽區：顯示 HTML；按下連結（網址、開啟檔案）時用系統預設程式開啟。清單與預覽寬度比例 3:4
+    // 預覽區：顯示 HTML；按下連結（網址、開啟檔案）時用系統預設程式開啟。清單與預覽寬度比例 3:4。
+    // 不能只用 setOpenExternalLinks(true)：它只處理網頁，遇到 file:/// 會直接在預覽區裡打開，
+    // PDF 變成亂碼、資料夾變成空白。所以關掉內建行為，全部交給 openPreviewLink() 處理
     m_preview = new QTextBrowser(splitter);
-    // 連結一律交給系統開啟（openPreviewLink）。QTextBrowser 預設會把 file:/// 連結
-    // 當成文件在預覽區裡顯示：PDF 會變成亂碼、資料夾則沒有反應。
     m_preview->setOpenLinks(false);
     connect(m_preview, &QTextBrowser::anchorClicked, this, &MainWindow::openPreviewLink);
+    // 選到 Word / PowerPoint 並停留 400 ms：開始轉檔
+    m_officeDelay.setSingleShot(true);
+    m_officeDelay.setInterval(400);
+    connect(&m_officeDelay, &QTimer::timeout, this, [this] {
+        const PocketItem *item = m_store.find(selectedItemId());
+        if (!item)
+            return;
+        bool added = false;
+        for (const QString &file : item->files) {
+            if (!PdfPreview::officeApp(file).isEmpty() && !m_officeRequested.contains(file)) {
+                m_officeRequested.append(file);
+                added = true;
+            }
+        }
+        if (added)
+            refreshPreview();
+    });
+    // 轉好了：如果使用者還在看這個片段，就更新預覽
+    const auto previewReady = [this](const QString &path) {
+        const PocketItem *item = m_store.find(selectedItemId());
+        if (item && item->files.contains(path))
+            refreshPreview();
+    };
+    connect(&m_pdfPreview, &PdfPreview::finished, this, previewReady);
+    connect(&m_officePreview, &PdfPreview::finished, this, previewReady);
     splitter->addWidget(m_tree);
     splitter->addWidget(m_preview);
     splitter->setStretchFactor(0, 3);
@@ -550,6 +699,7 @@ void MainWindow::createTray()
     menu->addAction(m_actCaptureClipboard);
     menu->addAction(m_actSendClipboard);
     menu->addAction(m_actStrips);
+    menu->addAction(m_actReceiveAlert);
     menu->addSeparator();
     menu->addAction(m_actQuit);
     m_tray->setContextMenu(menu);
@@ -557,6 +707,7 @@ void MainWindow::createTray()
         if (reason == QSystemTrayIcon::Trigger)
             showPocket();
     });
+    connect(m_tray, &QSystemTrayIcon::messageClicked, this, &MainWindow::onTrayMessageClicked);
     m_tray->show();
     // 關閉主視窗時不要結束程式（感應條與快捷鍵要繼續運作）
     QApplication::setQuitOnLastWindowClosed(false);
@@ -700,17 +851,27 @@ void MainWindow::onContentDropped(ScreenEdge edge, const ExtractedContent &conte
         statusBar()->showMessage(tr("拖進來的內容無法辨識"), 4000);
         return;
     }
+    // 從口袋清單拖出來的資料帶有片段 ID。不能只看前景視窗：從檔案總管直接拖檔案時，
+    // Windows 不一定會先把檔案總管切到最前面，前景可能還是 EdgeFlow，會誤判成「已經在口袋裡」
+    const bool fromPocket = m_store.find(content.pocketItemId) != nullptr;
+    const bool outsideFiles = !fromPocket && content.kind == QLatin1String("files");
+    // 前景是 EdgeFlow、但檔案是從外面拖來的：出處改記檔案所在的資料夾
+    ForegroundInfo origin = source;
+    if (fromSelf && outsideFiles) {
+        origin = ForegroundInfo();
+        origin.title = tr("資料夾：%1").arg(QFileInfo(content.files.value(0)).dir().dirName());
+    }
     // 右邊緣：傳給右側清單選取的裝置
     if (edge == ScreenEdge::Right) {
-        sendCaptured(content, source);
+        sendCaptured(content, origin);
         return;
     }
-    // 左邊緣但來源是口袋本身：已經在口袋裡了，不重複收
-    if (fromSelf) {
+    // 左邊緣但來源是口袋本身（清單上的片段，或預覽區選取的文字）：不重複收
+    if (fromPocket || (fromSelf && !outsideFiles)) {
         statusBar()->showMessage(tr("這個片段已經在口袋裡了"), 3000);
         return;
     }
-    addToPocket(content, source);
+    addToPocket(content, origin);
 }
 
 // 收進口袋：建立片段、記錄出處；圖片存檔、檔案複製；必要時在背景補上網址。
@@ -907,7 +1068,28 @@ void MainWindow::notify(const QString &title, const QString &text)
 {
     statusBar()->showMessage(text, 6000);
     if (m_tray && !isActiveWindow())
+        showTrayMessage(title, text);
+}
+
+// 一般的 Windows 通知。它和收到檔案無關，所以清掉記錄，點了只會開口袋，不會誤開之前的檔案
+void MainWindow::showTrayMessage(const QString &title, const QString &text)
+{
+    m_trayCount = 0;
+    setProperty("lastNotification", QString(title + QLatin1Char('\n') + text));  // 給自動測試檢查通知內容
+    if (m_tray)
         m_tray->showMessage(title, text, QSystemTrayIcon::Information, 4000);
+}
+
+// 使用者點了 Windows 通知。只有「剛收到、而且只有一項」才確定是哪個檔案，直接開啟；
+// 短時間內收到好幾項，或通知已經放了一陣子，就開口袋讓使用者自己選，避免開錯
+void MainWindow::onTrayMessageClicked()
+{
+    if (m_trayCount == 0) {
+        showPocket();
+        return;
+    }
+    const bool recent = m_trayTime.isValid() && m_trayTime.elapsed() < kTrayRecentMs;
+    openReceived(m_trayNotice, recent ? m_trayCount : 2);
 }
 
 // 實際傳送：依內容種類組成傳輸標頭（含出處）交給 PeerService。
@@ -967,6 +1149,38 @@ void MainWindow::onSendFinished(const QString &transferId, bool ok, qint64 bytes
                                                    {QStringLiteral("bytes"), double(bytes)},
                                                    {QStringLiteral("elapsedMs"), double(elapsedMs)},
                                                    {QStringLiteral("error"), error}});
+}
+
+// 使用者點了「收到內容」的通知：
+//   一個 PDF / Word / PowerPoint → 用電腦上對應的程式開啟
+//   一個網址                     → 用預設瀏覽器開啟
+//   純文字、圖片、其他檔案、一次好幾項或好幾個網址 → 開啟口袋並選取最新的一項
+// 第一次來自不認識的 IP 時，不論是什麼都先開口袋：傳送目前沒有配對確認，
+// 先讓使用者在口袋看過出處與內容，再決定要不要開啟。之後同一台電腦傳來的才直接開啟。
+void MainWindow::openReceived(const ReceiveNotice &notice, int count)
+{
+    m_trayCount = 0;  // 已經處理過了：之後再點 Windows 通知只開口袋，不會重複開同一個檔案
+    // 使用者願意點開，代表認識這台電腦：記下來，下次不再標示「不認識的 IP」（最多記 200 台）
+    QSettings settings(settingsPath(), QSettings::IniFormat);
+    QStringList known = settings.value(kKnownSendersKey).toStringList();
+    const QString key = senderKey(notice.senderName, notice.address);
+    if (!known.contains(key)) {
+        known.append(key);
+        settings.setValue(kKnownSendersKey, known.mid(qMax<qsizetype>(0, known.size() - 200)));
+    }
+
+    const PocketItem *item = m_store.find(notice.itemId);
+    const bool canOpenDirectly = item && count == 1 && notice.knownSender;  // 不認識的電腦：不直接開啟
+    const QUrl target = canOpenDirectly ? directOpenTarget(*item) : QUrl();
+    if (!target.isEmpty() && QDesktopServices::openUrl(target))
+        return;  // 已經直接開啟，不用再跳出口袋
+    showPocket();
+    selectItem(notice.itemId);
+    if (!notice.knownSender && count == 1)
+        statusBar()->showMessage(tr("第一次收到 %1（%2）傳來的內容，請先確認出處再開啟；之後這台電腦傳來的會直接開啟")
+                                     .arg(notice.senderName.simplified(), notice.address), 10000);
+    else if (!target.isEmpty())
+        statusBar()->showMessage(tr("無法直接開啟，請確認電腦有安裝可以開啟它的程式：%1").arg(target.toDisplayString(QUrl::PreferLocalFile)), 10000);
 }
 
 // 收到其他電腦傳來的內容：建立片段（沿用對方記錄的出處），並放進剪貼簿，
@@ -1041,14 +1255,49 @@ void MainWindow::onItemReceived(const ReceivedItem &received)
     TestLog::write(QStringLiteral("clipboard_written"), {{QStringLiteral("format"), clipboardFormat}});
     // 加入口袋並通知使用者
     m_store.add(item);
-    if (m_tray)
-        m_tray->showMessage(tr("收到來自 %1 的內容").arg(header.senderName), notice, QSystemTrayIcon::Information, 4000);
+    // 先在背景把預覽轉好，使用者點開時就能直接看到
+    if (!item.files.isEmpty()) {
+        if (PdfPreview::isPdf(received.filePath)) {
+            m_pdfPreview.prepare(received.filePath);
+        } else if (m_actPrepareOffice->isChecked() && !PdfPreview::officeApp(received.filePath).isEmpty()) {
+            m_officeRequested.append(received.filePath);
+            m_officePreview.prepare(received.filePath);
+        }
+    }
+    // Windows 通知：哪台電腦（名稱與 IP）傳了什麼。網址只顯示網站名稱、文字只顯示字數，不把內容秀在畫面上
+    ReceiveNotice info;
+    info.itemId = item.id;
+    info.senderName = header.senderName;
+    info.address = received.from.toString();
+    info.knownSender = QSettings(settingsPath(), QSettings::IniFormat).value(kKnownSendersKey).toStringList()
+                            .contains(senderKey(info.senderName, info.address));
+    const QString links = item.kind == QLatin1String("text") ? describeLinks(item.text) : QString();
+    if (!links.isEmpty())
+        info.description = links;
+    else if (item.kind == QLatin1String("text"))
+        info.description = tr("文字（%1 字）").arg(item.text.size());
+    else
+        info.description = (item.kind == QLatin1String("image") ? tr("圖片：%1（%2）") : tr("檔案：%1（%2）"))
+                                .arg(QFileInfo(received.filePath).fileName(), formatFileSize(received.data.size()));
+    const bool alert = m_actReceiveAlert->isChecked();  // 使用者關閉提醒時，不跳通知，只更新狀態列
+    if (alert) {
+        // 通知寫明傳了什麼與 IP；點它會直接開啟（見 onTrayMessageClicked()）
+        const bool together = m_trayCount > 0 && m_trayTime.elapsed() < kTrayRecentMs;
+        const int count = together ? m_trayCount + 1 : 1;
+        const QString sender = (info.knownSender ? tr("IP：%1") : tr("⚠ 不認識的 IP：%1")).arg(info.address);
+        showTrayMessage(tr("收到來自 %1 的內容").arg(header.senderName.simplified()),
+                        QStringLiteral("%1\n%2\n%3").arg(info.description, sender, count > 1 ? tr("共收到 %1 項，點一下開啟口袋").arg(count) : tr("點一下開啟")));
+        m_trayNotice = info;
+        m_trayCount = count;
+        m_trayTime.start();
+    }
     statusBar()->showMessage(tr("收到來自 %1 的內容：%2").arg(header.senderName, notice), 6000);
 }
 
 // ------------------------------------------------------------------ 畫面更新
 
 // 依出處分組重建片段清單：每個出處一個粗體的群組標題，底下是該出處的片段。
+// 順序由 displayOrder() 決定：有重要片段的群組在最上面，組內重要的也排前面。
 // 重建前先記住選取狀態，重建後恢復，使用者的選取才不會被打斷。
 void MainWindow::refreshTree()
 {
@@ -1058,7 +1307,9 @@ void MainWindow::refreshTree()
     m_tree->clear();
     QHash<QString, QTreeWidgetItem *> groups;
     QTreeWidgetItem *current = nullptr;
-    for (const PocketItem &item : m_store.items()) {
+    const QList<const PocketItem *> ordered = m_store.displayOrder();
+    for (const PocketItem *entry : ordered) {
+        const PocketItem &item = *entry;
         QTreeWidgetItem *group = groups.value(item.groupKey());
         if (!group) {
             group = new QTreeWidgetItem(m_tree, {item.groupTitle()});
@@ -1073,6 +1324,11 @@ void MainWindow::refreshTree()
         // 片段項目：第一欄是摘要、第二欄是時間，片段 ID 存在 kIdRole
         auto *child = new QTreeWidgetItem(group, {item.summary(), item.capturedAt.toString(QStringLiteral("HH:mm:ss"))});
         child->setData(0, kIdRole, item.id);
+        // 重要與不急才顯示圓點；普通不顯示，清單才不會太花
+        if (item.importance != 0) {
+            child->setIcon(0, importanceIcon(item.importance));
+            child->setToolTip(0, item.importance > 0 ? tr("重要") : tr("不急"));
+        }
         if (selectedIds.contains(item.id))
             child->setSelected(true);
         if (item.id == currentId)
@@ -1095,6 +1351,95 @@ void MainWindow::refreshPreview()
     }
     const QTreeWidgetItem *current = m_tree->currentItem();
     showItem(ids.size() == 1 ? ids.first() : current ? current->data(0, kIdRole).toString() : QString());
+}
+
+// Word / PowerPoint 的預覽：選到之後自動用 Office 轉檔（關閉巨集、開的是複本），好了就顯示各頁。
+// 「再試一次」連結裡的編號是檔案在片段中的順序（一個片段可能有好幾個檔案）
+QString MainWindow::officePreviewHtml(const QString &path, qsizetype index)
+{
+    const QString app = PdfPreview::officeApp(path) == QLatin1String("word") ? QStringLiteral("Word") : QStringLiteral("PowerPoint");
+    const auto link = [index](const QString &text) {
+        return QStringLiteral("<a href=\"%1:%2\">%3</a>").arg(kPreviewScheme).arg(index).arg(text);
+    };
+    const QString loading = tr("<p style=\"color:gray\">正在用 %1 產生預覽，第一次可能要等十幾秒…</p>").arg(app);
+    if (!m_officeRequested.contains(path)) {
+        m_officeDelay.start();  // 時間到仍停在這個片段才真的開始轉檔（見 createCentralWidget()）
+        return loading;
+    }
+    const PdfPages pages = m_officePreview.pages(path);
+    if (pages.state == PdfPages::State::Loading)
+        return loading;
+    if (pages.state == PdfPages::State::Failed)
+        return tr("<p style=\"color:gray\">無法產生預覽，請按「開啟檔案」。<br>原因：%1</p><p>%2</p>")
+            .arg(pages.error.toHtmlEscaped(), link(tr("再試一次")));
+    return pdfPreviewHtml(pages);
+}
+
+// PDF、Word、PowerPoint 的預覽：顯示第一頁與總頁數，讓使用者快速認出是哪份檔案
+QString MainWindow::pdfPreviewHtml(const PdfPages &pdf)
+{
+    if (pdf.state == PdfPages::State::Loading)
+        return tr("<p style=\"color:gray\">正在產生 PDF 預覽…</p>");
+    if (pdf.state == PdfPages::State::Failed)
+        return tr("<p style=\"color:gray\">這個 PDF 無法在這裡預覽（可能有密碼或已損壞），請按「開啟檔案」。<br>原因：%1</p>").arg(pdf.error.toHtmlEscaped());
+    // 圖片寬度配合預覽區，太寬或太窄都不好讀
+    const int width = qBound(300, m_preview->viewport()->width() - 40, 900);
+    // 預覽區自己縮小圖片時不會做平滑處理，小字會糊成鋸齒。所以先用平滑方式縮成剛好的大小
+    // （乘上螢幕縮放比例），存在原圖旁邊；同樣大小縮過一次就直接沿用
+    const int pixels = qRound(width * m_preview->devicePixelRatioF());
+    const auto scaledPage = [pixels](const QString &original) {
+        const QFileInfo info(original);
+        const QString path = info.dir().filePath(QStringLiteral("view-%1-%2").arg(pixels).arg(info.fileName()));
+        if (!QFileInfo::exists(path)
+            && !QImage(original).scaledToWidth(pixels, Qt::SmoothTransformation).save(path, "PNG", 80))
+            return original;  // 存不了就用原圖，只是字比較不清楚
+        return path;
+    };
+    QString html;
+    for (qsizetype i = 0; i < pdf.images.size(); ++i) {
+        html += tr("<p style=\"color:gray\">第 %1 頁，共 %2 頁</p>").arg(i + 1).arg(pdf.pageCount);
+        html += QStringLiteral("<p><img src=\"%1\" width=\"%2\"></p>").arg(QUrl::fromLocalFile(scaledPage(pdf.images.at(i))).toString()).arg(width);
+    }
+    if (pdf.pageCount > pdf.images.size())
+        html += tr("<p style=\"color:gray\">（只顯示第一頁，完整內容請按「開啟檔案」）</p>");
+    return html;
+}
+
+// 按下預覽區的連結。
+//   http / https：用瀏覽器開啟
+//   檔案、資料夾：只開目前這個片段的檔案與它所在的資料夾，而且不開程式檔。
+//     出處網址可能是別台電腦傳來的，如果寫成 file:///...exe，點了也不會執行
+void MainWindow::openPreviewLink(const QUrl &url)
+{
+    // 「再試一次」：找出是哪個檔案，忘記上次的結果並重新轉檔
+    if (url.scheme() == kPreviewScheme) {
+        const PocketItem *item = m_store.find(selectedItemId());
+        const QString path = item ? item->files.value(url.path().toInt()) : QString();
+        if (PdfPreview::officeApp(path).isEmpty())
+            return;
+        m_officePreview.forget(path);
+        refreshPreview();
+        return;
+    }
+    bool allowed = url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https");
+    if (url.isLocalFile()) {
+        const QString path = QDir::cleanPath(url.toLocalFile());
+        const PocketItem *item = m_store.find(selectedItemId());
+        const QStringList files = item ? item->files : QStringList();
+        for (const QString &file : files) {
+            const QFileInfo info(file);
+            const bool isFile = path.compare(QDir::cleanPath(info.absoluteFilePath()), Qt::CaseInsensitive) == 0;
+            const bool isFolder = path.compare(QDir::cleanPath(info.absolutePath()), Qt::CaseInsensitive) == 0;
+            if ((isFile && !isRunnableFile(path)) || isFolder)
+                allowed = true;
+        }
+    }
+    if (!allowed) {
+        statusBar()->showMessage(tr("為了安全，不開啟這個連結：%1").arg(url.toString()), 6000);
+        return;
+    }
+    if (!QDesktopServices::openUrl(url))
+        statusBar()->showMessage(tr("無法開啟，請確認電腦有可以開啟它的程式：%1").arg(url.toDisplayString(QUrl::PreferLocalFile)), 8000);
 }
 
 // 多選時的預覽：列出選了哪些片段（最多 50 筆），刪除前可以再確認一次
@@ -1153,8 +1498,16 @@ void MainWindow::showItem(const QString &id)
     if (item->kind == QLatin1String("image")) {
         html += QStringLiteral("<p><img src=\"%1\" width=\"420\"></p>").arg(QUrl::fromLocalFile(item->imagePath).toString());
     } else if (item->kind == QLatin1String("files")) {
-        for (const QString &file : item->files)
+        m_officePreview.clearPending();
+        m_pdfPreview.clearPending();  // 之前選過、還沒開始轉的 PDF 不用轉了
+        for (qsizetype i = 0; i < item->files.size(); ++i) {
+            const QString &file = item->files.at(i);
             html += filePreviewHtml(file);
+            if (PdfPreview::isPdf(file))
+                html += pdfPreviewHtml(m_pdfPreview.pages(file));
+            else if (!PdfPreview::officeApp(file).isEmpty() && QFileInfo(file).isFile())
+                html += officePreviewHtml(file, i);
+        }
     } else {
         html += QStringLiteral("<p>%1</p>").arg(item->text.toHtmlEscaped().replace(QLatin1Char('\n'), QStringLiteral("<br>")));
     }
@@ -1225,6 +1578,13 @@ void MainWindow::updateStatus()
     m_actDelete->setEnabled(selectedCount > 0);
     m_actDelete->setText(selectedCount > 1 ? tr("刪除 %1 個片段(&D)").arg(selectedCount) : tr("刪除片段(&D)"));
     m_actSend->setEnabled(hasSelection && !targetPeerId().isEmpty());
+    // 重要程度：有選取才能設定（可多選）；只選一個時，在它目前的程度打勾
+    const PocketItem *single = hasSelection ? m_store.find(selectedItemId()) : nullptr;
+    m_importanceMenu->setEnabled(selectedCount > 0);
+    for (QAction *act : std::as_const(m_importanceActions)) {
+        act->setEnabled(selectedCount > 0);
+        act->setChecked(single && single->importance == act->data().toInt());
+    }
     if (selectedCount > 1)
         m_itemStatus->setText(tr("口袋：%1 個片段（已選取 %2 個）").arg(m_store.items().size()).arg(selectedCount));
     m_actExport->setEnabled(!m_store.items().isEmpty());
@@ -1318,6 +1678,18 @@ void MainWindow::exportMarkdown()
         QMessageBox::warning(this, tr("匯出失敗"), error);
     else
         statusBar()->showMessage(tr("已匯出到 %1").arg(QDir::toNativeSeparators(path)), 4000);
+}
+
+// 設定選取片段的重要程度。資料變動後清單會自動重新排序並存檔，選取的片段維持選取
+void MainWindow::setSelectedImportance(int importance)
+{
+    const QStringList ids = selectedItemIds();
+    if (ids.isEmpty())
+        return;
+    m_store.setImportance(ids, importance);
+    updateStatus();  // 點了原本就打勾的項目時資料沒有變動，也要把勾選狀態還原
+    const QString label = importance > 0 ? tr("重要") : importance < 0 ? tr("不急") : tr("普通");
+    statusBar()->showMessage(tr("已將 %1 個片段設為「%2」").arg(ids.size()).arg(label), 4000);
 }
 
 // 刪除選取的片段：2 筆以上先確認；刪除後一併清掉口袋自己的複本
@@ -1424,26 +1796,6 @@ void MainWindow::setTrashHandler(TrashHandler handler)
     m_moveToTrash = std::move(handler);
 }
 
-// 預覽區的連結被點擊：交給系統用預設方式開啟——
-// 檔案用預設程式、資料夾用檔案總管、網址用瀏覽器。
-// 程式與腳本（exe、bat……）一律不開，避免點一下就執行來路不明的程式。
-void MainWindow::openPreviewLink(const QUrl &url)
-{
-    // 本機檔案或資料夾（file:///）：先擋掉程式檔，再確認它還存在
-    if (url.isLocalFile()) {
-        const QString path = url.toLocalFile();
-        if (isRunnableFile(path))
-            return;
-        if (!QFileInfo::exists(path)) {  // 例如原檔已被搬走或刪除
-            notify(tr("無法開啟"), tr("找不到 %1").arg(QDir::toNativeSeparators(path)));
-            return;
-        }
-    }
-    // 交給 Windows：等同在檔案總管連點兩下（檔案）或開啟資料夾、在瀏覽器開網址
-    if (!QDesktopServices::openUrl(url))
-        notify(tr("無法開啟"), tr("沒有可以開啟 %1 的程式").arg(url.toDisplayString()));
-}
-
 // 把選取的片段放回剪貼簿（Ctrl+C、連點兩下、右鍵「複製」）
 void MainWindow::copySelected()
 {
@@ -1502,8 +1854,7 @@ void MainWindow::closeEvent(QCloseEvent *event)
         event->ignore();
         if (!m_trayHintShown) {
             m_trayHintShown = true;
-            m_tray->showMessage(tr("EdgeFlow 仍在執行"), tr("感應條會繼續運作；要結束請在系統匣圖示按右鍵選「離開」。"),
-                                QSystemTrayIcon::Information, 4000);
+            showTrayMessage(tr("EdgeFlow 仍在執行"), tr("感應條會繼續運作；要結束請在系統匣圖示按右鍵選「離開」。"));
         }
         return;
     }
@@ -1518,6 +1869,12 @@ QString MainWindow::pocketPath() const
     if (!m_options.dataDir.isEmpty())
         return QDir(m_options.dataDir).filePath(QStringLiteral("pocket.json"));
     return QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).filePath(QStringLiteral("pocket.json"));
+}
+
+// 使用者設定：口袋檔旁邊的 settings.ini
+QString MainWindow::settingsPath() const
+{
+    return QFileInfo(pocketPath()).absoluteDir().filePath(QStringLiteral("settings.ini"));
 }
 
 // 檔案複本：口袋檔旁邊的 files/ 資料夾

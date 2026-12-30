@@ -18,6 +18,8 @@
 #include <QSaveFile>
 #include <QUrl>
 
+#include <algorithm>
+
 // 匿名命名空間：只在本檔使用的輔助函式
 namespace {
 
@@ -60,6 +62,7 @@ QJsonObject PocketItem::toJson() const
              {QStringLiteral("url"), source.url},
              {QStringLiteral("urlMethod"), source.urlMethod},
          }},
+        {QStringLiteral("importance"), importance},
         {QStringLiteral("receivedFrom"), receivedFrom},
     };
 }
@@ -84,6 +87,8 @@ PocketItem PocketItem::fromJson(const QJsonObject &object)
     item.source.processName = source.value(QStringLiteral("processName")).toString();
     item.source.url = source.value(QStringLiteral("url")).toString();
     item.source.urlMethod = source.value(QStringLiteral("urlMethod")).toString();
+    // 舊版口袋檔沒有這個欄位 → 0（普通）；超出範圍的值也拉回 -1～1
+    item.importance = qBound(-1, object.value(QStringLiteral("importance")).toInt(0), 1);
     item.receivedFrom = object.value(QStringLiteral("receivedFrom")).toString();
     return item;
 }
@@ -194,6 +199,63 @@ bool PocketStore::updateSource(const QString &id, const SourceInfo &source)
         }
     }
     return false;
+}
+
+// 設定重要程度：全部改完才發出一次 changed()，避免介面重新整理很多次
+int PocketStore::setImportance(const QStringList &ids, int importance)
+{
+    const int value = qBound(-1, importance, 1);
+    int updated = 0;
+    for (PocketItem &item : m_items) {
+        if (item.importance != value && ids.contains(item.id)) {
+            item.importance = value;
+            ++updated;
+        }
+    }
+    if (updated > 0)
+        emit changed();
+    return updated;
+}
+
+// 清單的顯示順序（說明見 pocketstore.h）
+QList<const PocketItem *> PocketStore::displayOrder() const
+{
+    // 1. 每個群組記下：第幾個出現、組內最高的重要程度
+    struct Group
+    {
+        qsizetype order = 0;
+        int highest = -1;
+    };
+    QHash<QString, Group> groups;
+    struct Entry
+    {
+        const PocketItem *item;
+        QString key;
+    };
+    QList<Entry> entries;
+    for (const PocketItem &item : m_items) {
+        const QString key = item.groupKey();
+        if (!groups.contains(key))
+            groups.insert(key, Group{groups.size(), -1});
+        Group &group = groups[key];
+        group.highest = qMax(group.highest, item.importance);
+        entries.append({&item, key});
+    }
+    // 2. 依序比較：群組的重要程度 → 群組出現的先後 → 片段的重要程度。
+    //    stable_sort 會讓「比起來一樣」的片段維持原本的順序
+    std::stable_sort(entries.begin(), entries.end(), [&groups](const Entry &a, const Entry &b) {
+        const Group ga = groups.value(a.key);
+        const Group gb = groups.value(b.key);
+        if (ga.highest != gb.highest)
+            return ga.highest > gb.highest;
+        if (ga.order != gb.order)
+            return ga.order < gb.order;
+        return a.item->importance > b.item->importance;
+    });
+    QList<const PocketItem *> sorted;
+    for (const Entry &entry : std::as_const(entries))
+        sorted.append(entry.item);
+    return sorted;
 }
 
 // 把口袋存成 JSON 檔

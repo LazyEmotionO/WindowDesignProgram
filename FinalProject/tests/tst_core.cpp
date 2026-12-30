@@ -454,6 +454,53 @@ private slots:
         QVERIFY(!isImageFile(QStringLiteral("noextension")));
     }
 
+    // 重要程度：影響群組與組內的顯示順序、會存檔，舊版口袋檔視為普通
+    void importanceSortsGroupsAndItemsAndIsSaved()
+    {
+        PocketStore store;
+        const auto add = [&store](const char *id, const char *window) {
+            PocketItem item;
+            item.id = QString::fromLatin1(id);
+            item.kind = QStringLiteral("text");
+            item.source.windowTitle = QString::fromLatin1(window);
+            store.add(item);
+        };
+        const auto order = [](const PocketStore &s) {
+            QStringList ids;
+            for (const PocketItem *item : s.displayOrder())
+                ids << item->id;
+            return ids.join(QLatin1Char(' '));
+        };
+        // 兩組交錯加入：都是普通時，依群組與擷取順序
+        add("a1", "A");
+        add("b1", "B");
+        add("a2", "A");
+        add("b2", "B");
+        add("c1", "C");
+        QCOMPARE(order(store), QStringLiteral("a1 a2 b1 b2 c1"));
+
+        // b2 設為重要：B 組移到最上面，b2 在組內排第一；a1 設為不急：只在組內往後
+        QSignalSpy changed(&store, &PocketStore::changed);
+        QCOMPARE(store.setImportance({QStringLiteral("b2")}, 1), 1);
+        QCOMPARE(store.setImportance({QStringLiteral("a1")}, -1), 1);
+        QCOMPARE(store.setImportance({QStringLiteral("a1")}, -1), 0);  // 沒有改變就不通知
+        QCOMPARE(changed.size(), 2);
+        QCOMPARE(order(store), QStringLiteral("b2 b1 a2 a1 c1"));
+        QCOMPARE(store.items().first().id, QStringLiteral("a1"));  // 原始順序不變
+
+        // 整組都不急 → 沉到最下面
+        store.setImportance({QStringLiteral("a1"), QStringLiteral("a2")}, -1);
+        QCOMPARE(order(store), QStringLiteral("b2 b1 c1 a1 a2"));
+
+        // 存檔再讀回，順序相同；舊版口袋檔沒有這個欄位時視為普通
+        QTemporaryDir dir;
+        QVERIFY(store.save(dir.filePath(QStringLiteral("p.json"))));
+        PocketStore loaded;
+        QVERIFY(loaded.load(dir.filePath(QStringLiteral("p.json"))));
+        QCOMPARE(order(loaded), order(store));
+        QCOMPARE(PocketItem::fromJson(QJsonObject()).importance, 0);
+    }
+
     // 一次刪除多個片段：只刪指定的，而且只發出一次 changed()
     void removeItemsDeletesOnlyListedItemsOnce()
     {
