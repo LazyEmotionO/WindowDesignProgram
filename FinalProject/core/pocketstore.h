@@ -39,6 +39,7 @@ struct PocketItem
     QStringList files;  // 口袋保存的檔案複本（檔案太大或是資料夾時，記錄的是原始路徑）
     QStringList originalFiles;  // 擷取當下檔案原本所在的位置
     SourceInfo source;  // 出處
+    int importance = 0;  // 重要程度：1 = 重要、0 = 普通（預設）、-1 = 不急
     QString receivedFrom;  // 從區網收到時，傳送端的裝置名稱；自己收集的片段為空字串
 
     QJsonObject toJson() const;  // 轉成 JSON（存檔用）
@@ -66,6 +67,11 @@ public:
     int removeItems(const QStringList &ids);  // 一次刪除多個片段，回傳實際刪除的數量；只發出一次 changed()
     void clear();  // 清空口袋
     bool updateSource(const QString &id, const SourceInfo &source);  // 更新某個片段的出處（例如 UI Automation 晚一點才讀到網址）
+
+    int setImportance(const QStringList &ids, int importance);  // 一次設定多個片段的重要程度，回傳實際改變的數量；只發出一次 changed()
+    // 清單的顯示順序：先排群組（看組內最重要的片段），同一組內再把重要的排前面；
+    // 重要程度相同時維持原本的擷取順序。只影響顯示，不會改變 items() 的順序
+    QList<const PocketItem *> displayOrder() const;
 
     bool save(const QString &path, QString *error = nullptr) const;  // 存成 JSON 檔；失敗時 error 會寫入原因
     bool load(const QString &path, QString *error = nullptr);  // 從 JSON 檔讀回口袋

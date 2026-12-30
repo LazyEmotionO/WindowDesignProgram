@@ -18,9 +18,11 @@
 #include "dragmonitor.h"
 #include "foregroundinfo.h"
 #include "mimeextract.h"
+#include "pdfpreview.h"
 #include "peerservice.h"
 #include "pocketstore.h"
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <functional>
 #include <QIcon>
@@ -38,6 +40,16 @@ class QMenu;
 class QSystemTrayIcon;
 class QTextBrowser;
 class QTreeWidget;
+
+// 一則「收到內容」的通知
+struct ReceiveNotice
+{
+    QString itemId;  // 口袋片段的 ID（點通知時用來找到它）
+    QString senderName;  // 傳送端的電腦名稱
+    QString address;  // 傳送端的 IP 位址（取自實際連線，不是對方自己填的）
+    bool knownSender = true;  // 以前點開過這台電腦（名稱 + IP）傳來的東西；false 時顯示「不認識的 IP」
+    QString description;  // 傳了什麼，例如「檔案：報告.pdf（1.2 MB）」
+};
 
 // 口袋主視窗：依出處分組列出片段、顯示出處、匯出筆記，並管理感應條與區網傳輸
 class MainWindow : public QMainWindow
@@ -86,6 +98,9 @@ private:
     void readBrowserUrl(quintptr hwnd, int timeoutMs, std::function<void(const QString &url)> done);
     void notify(const QString &title, const QString &text);  // 狀態列訊息 + 系統匣通知
     void onSendFinished(const QString &transferId, bool ok, qint64 bytes, qint64 elapsedMs, const QString &error);  // 一次傳送結束
+    Q_INVOKABLE void onTrayMessageClicked();  // 點 Windows 通知：直接開啟剛收到的內容
+    void showTrayMessage(const QString &title, const QString &text);  // 一般的 Windows 通知（點了只會開口袋）
+    void openReceived(const ReceiveNotice &notice, int count);  // 依種類直接開啟檔案、網站或口袋
     void onItemReceived(const ReceivedItem &item);  // 收到其他電腦傳來的內容
 
     // --- 畫面更新 ---
@@ -93,6 +108,9 @@ private:
     void showItem(const QString &id);  // 預覽單一片段
     QString extraSourceRows(const PocketItem &item) const;  // 出處表格的額外列（傳送自、原始位置）
     void refreshPreview();  // 依選取狀態更新預覽：單選顯示內容，多選列出清單
+    QString officePreviewHtml(const QString &path, qsizetype index);  // Word / PowerPoint 的預覽：停在這個片段一下子就自動轉檔
+    QString pdfPreviewHtml(const PdfPages &pdf);  // PDF 各頁的 HTML；還沒轉好時顯示「正在產生預覽」
+    void openPreviewLink(const QUrl &url);  // 按下預覽區的連結：網頁交給瀏覽器，檔案與資料夾交給系統開啟
     void showSelectionSummary(const QStringList &ids);  // 多選時的預覽清單
     void refreshPeers();  // 更新裝置清單
     void updateStatus();  // 更新狀態列與各動作是否可用
@@ -106,6 +124,7 @@ private:
     void openPocketFile();  // 開啟口袋檔
     void savePocketFileAs();  // 另存口袋檔
     void exportMarkdown();  // 匯出 Markdown
+    void setSelectedImportance(int importance);  // 設定選取片段的重要程度（1 重要、0 普通、-1 不急）
     void deleteSelected();  // 刪除選取的片段
     void clearPocket();  // 清空口袋
     void deletePocketCopies(const QList<PocketItem> &items) const;  // 刪除口袋自己保存的截圖與檔案複本
@@ -115,6 +134,7 @@ private:
     void quit();  // 存檔並結束程式
 
     // --- 資料位置 ---
+    QString settingsPath() const;  // 使用者設定 settings.ini 的位置
     QString pocketPath() const;  // 口袋檔 pocket.json 的位置
     QString imageDir() const;  // 截圖資料夾
     QString filesDir() const;  // 檔案複本資料夾（每個片段一個子資料夾）
@@ -124,6 +144,10 @@ private:
     AppOptions m_options;  // 命令列設定
     PocketStore m_store;  // 口袋資料
     DragMonitor m_dragMonitor;  // 全域拖曳偵測
+    QStringList m_officeRequested;  // 已經要求轉檔的 Word / PowerPoint 檔
+    QTimer m_officeDelay;  // 選到 Word / PowerPoint 後稍等一下才轉檔，快速滑過清單時不會一直啟動 Office
+    PdfPreview m_pdfPreview;  // 在背景把 PDF 轉成圖片，給預覽區顯示
+    PdfPreview m_officePreview;  // Word、PowerPoint 用另一個，各自排隊，PDF 不必等 Office
     PeerService *m_peers = nullptr;  // 區網服務（停用網路時為 nullptr）
     GlobalHotkey *m_hotkey = nullptr;  // Ctrl+Alt+S：把剪貼簿傳給選取的裝置
     GlobalHotkey *m_pocketHotkey = nullptr;  // Ctrl+Alt+X：把剪貼簿收進口袋
@@ -142,6 +166,10 @@ private:
     QLabel *m_stripStatus = nullptr;  // 狀態列：感應條
     QLabel *m_peerStatus = nullptr;  // 狀態列：裝置數
     QLabel *m_itemStatus = nullptr;  // 狀態列：片段數
+    // Windows 只會通知「有人點了通知」，不會說是哪一則，所以要自己記住最後一則收到的內容
+    ReceiveNotice m_trayNotice;  // 最後一則「收到內容」通知
+    int m_trayCount = 0;  // 短時間內收到幾項；0 表示最後一則通知不是「收到內容」
+    QElapsedTimer m_trayTime;  // 距離最後一則通知多久
     QSystemTrayIcon *m_tray = nullptr;  // 系統匣圖示
     QMenu *m_viewMenu = nullptr;  // 「檢視」選單
 
@@ -159,6 +187,10 @@ private:
     QAction *m_actCaptureClipboard = nullptr;
     QAction *m_actRefreshPeers = nullptr;
     QAction *m_actStrips = nullptr;
+    QMenu *m_importanceMenu = nullptr;  // 「重要程度」子選單（編輯選單與右鍵選單共用）
+    QList<QAction *> m_importanceActions;  // 重要、普通、不急三個動作；data() 是對應的數值
+    QAction *m_actPrepareOffice = nullptr;  // 收到 Word / PowerPoint 時先在背景準備預覽（可勾選，預設關閉）
+    QAction *m_actReceiveAlert = nullptr;  // 收到內容時跳出提醒（可勾選，設定會記住）
     QAction *m_actAbout = nullptr;
 };
 
