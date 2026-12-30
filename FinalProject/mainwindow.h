@@ -38,6 +38,7 @@ class QMenu;
 class QSystemTrayIcon;
 class QTextBrowser;
 class QTreeWidget;
+class QUrl;
 
 // 口袋主視窗：依出處分組列出片段、顯示出處、匯出筆記，並管理感應條與區網傳輸
 class MainWindow : public QMainWindow
@@ -111,6 +112,7 @@ private:
     void deletePocketCopies(const QList<PocketItem> &items) const;  // 刪除口袋自己保存的截圖與檔案複本
     void sendSelected();  // 傳送選取的片段
     void copySelected();  // 把選取的片段放回剪貼簿
+    void openPreviewLink(const QUrl &url);  // 預覽區的連結交給系統開啟（檔案、資料夾、網址）
     void about();  // 關於
     void quit();  // 存檔並結束程式
 

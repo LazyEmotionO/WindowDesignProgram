@@ -30,6 +30,7 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QKeyEvent>
+#include <QDesktopServices>
 #include <QDir>
 #include <QDockWidget>
 #include <QFileDialog>
@@ -481,7 +482,10 @@ void MainWindow::createCentralWidget()
 
     // 預覽區：顯示 HTML；按下連結（網址、開啟檔案）時用系統預設程式開啟。清單與預覽寬度比例 3:4
     m_preview = new QTextBrowser(splitter);
-    m_preview->setOpenExternalLinks(true);
+    // 連結一律交給系統開啟（openPreviewLink）。QTextBrowser 預設會把 file:/// 連結
+    // 當成文件在預覽區裡顯示：PDF 會變成亂碼、資料夾則沒有反應。
+    m_preview->setOpenLinks(false);
+    connect(m_preview, &QTextBrowser::anchorClicked, this, &MainWindow::openPreviewLink);
     splitter->addWidget(m_tree);
     splitter->addWidget(m_preview);
     splitter->setStretchFactor(0, 3);
@@ -1359,6 +1363,26 @@ void MainWindow::deletePocketCopies(const QList<PocketItem> &items) const
             && !item.id.startsWith(QLatin1Char('.')))
             QDir(filesDir()).rmdir(item.id);  // rmdir 只會刪除空資料夾
     }
+}
+
+// 預覽區的連結被點擊：交給系統用預設方式開啟——
+// 檔案用預設程式、資料夾用檔案總管、網址用瀏覽器。
+// 程式與腳本（exe、bat……）一律不開，避免點一下就執行來路不明的程式。
+void MainWindow::openPreviewLink(const QUrl &url)
+{
+    // 本機檔案或資料夾（file:///）：先擋掉程式檔，再確認它還存在
+    if (url.isLocalFile()) {
+        const QString path = url.toLocalFile();
+        if (isRunnableFile(path))
+            return;
+        if (!QFileInfo::exists(path)) {  // 例如原檔已被搬走或刪除
+            notify(tr("無法開啟"), tr("找不到 %1").arg(QDir::toNativeSeparators(path)));
+            return;
+        }
+    }
+    // 交給 Windows：等同在檔案總管連點兩下（檔案）或開啟資料夾、在瀏覽器開網址
+    if (!QDesktopServices::openUrl(url))
+        notify(tr("無法開啟"), tr("沒有可以開啟 %1 的程式").arg(url.toDisplayString()));
 }
 
 // 把選取的片段放回剪貼簿（Ctrl+C、連點兩下、右鍵「複製」）

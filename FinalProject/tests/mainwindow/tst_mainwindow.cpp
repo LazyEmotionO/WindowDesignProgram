@@ -2,7 +2,8 @@
 // tst_mainwindow.cpp：口袋主視窗的視窗層測試（QtTest）
 // ----------------------------------------------------------------------------
 // 建立真正的 MainWindow，用 QTest 直接把滑鼠點擊與按鍵事件送進元件，
-// 驗證多選、刪除、右鍵選單、兩個視窗互傳並保留出處、檔案內容保存等流程。
+// 驗證多選、刪除、右鍵選單、兩個視窗互傳並保留出處、檔案內容保存、
+// 預覽連結交給系統開啟等流程。
 // 請以 QT_QPA_PLATFORM=offscreen 執行：視窗不會出現在螢幕上，
 // 也不會用到真實的滑鼠、鍵盤與剪貼簿。
 // ============================================================================
@@ -13,6 +14,7 @@
 #include <QAction>
 #include <QApplication>
 #include <QClipboard>
+#include <QDesktopServices>
 #include <QDir>
 #include <QFile>
 #include <QMimeData>
@@ -25,7 +27,10 @@
 #include <QPushButton>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTextBlock>
 #include <QTextBrowser>
+#include <QTextCursor>
+#include <QTextDocument>
 #include <QTimer>
 #include <QTreeWidget>
 
@@ -34,6 +39,18 @@
 // 測試開始時的口袋內容（兩個出處群組）：
 //   Group A：alpha one、alpha two
 //   Group B：beta one、beta two
+// 攔截 QDesktopServices::openUrl()：測試時記下要開啟的網址，不會真的開啟程式或檔案總管
+class UrlCatcher : public QObject
+{
+    Q_OBJECT
+public slots:
+    // 由 QDesktopServices::setUrlHandler() 指定：系統要開啟網址時改呼叫這裡
+    void open(const QUrl &url) { urls.append(url); }
+
+public:
+    QList<QUrl> urls;  // 依點擊順序記下的網址
+};
+
 class TestMainWindow : public QObject
 {
     Q_OBJECT
@@ -326,6 +343,78 @@ private slots:
     }
 
     // 收進口袋的檔案保留完整內容：預覽顯示全文，刪掉原檔後內容仍在，刪除片段時清掉複本
+    // 找出預覽區中文字為 text 的連結在畫面上的位置（viewport 座標）
+    static QPoint anchorPoint(QTextBrowser *browser, const QString &text)
+    {
+        // 逐段（block）、逐片（fragment）走訪文件；同一片段內的文字格式相同
+        QTextDocument *doc = browser->document();
+        for (QTextBlock block = doc->begin(); block.isValid(); block = block.next()) {
+            for (auto it = block.begin(); !it.atEnd(); ++it) {
+                const QTextFragment fragment = it.fragment();
+                // 是連結（<a href>）而且文字符合，就取它第一個字所在的矩形中心
+                if (fragment.charFormat().isAnchor() && fragment.text().contains(text)) {
+                    QTextCursor cursor(doc);
+                    cursor.setPosition(fragment.position() + 1);
+                    return browser->cursorRect(cursor).center();
+                }
+            }
+        }
+        return {};  // 找不到：回傳空座標，由呼叫端判定失敗
+    }
+
+    // 預覽區的「開啟檔案」「開啟所在資料夾」要交給系統開啟（預設程式、檔案總管），
+    // 不能在預覽區裡把檔案當成文件顯示（PDF 會變成亂碼，資料夾則沒有反應）
+    void previewLinksAreOpenedBySystem()
+    {
+        // 準備：在暫存的口袋資料夾裡放一個 PDF 複本（放在 files/<id>/ 下，和實際收進口袋時相同）
+        QTemporaryDir data;
+        const QString pdf = data.filePath(QStringLiteral("files/p1/規格書.pdf"));
+        QDir().mkpath(QFileInfo(pdf).absolutePath());
+        QFile file(pdf);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("%PDF-1.4\n%\xE2\xE3\xCF\xD3\n1 0 obj\n"); // 二進位內容，模擬 PDF
+        file.close();
+
+        // 建立一筆指向這個 PDF 的檔案片段，存成 pocket.json，讓主視窗啟動時讀進來
+        PocketStore store;
+        PocketItem item = makeItem(QStringLiteral("p1"), QString(), QStringLiteral("規格書.pdf - 檔案總管"));
+        item.kind = QStringLiteral("files");
+        item.files = {pdf};
+        store.add(item);
+        QVERIFY(store.save(data.filePath(QStringLiteral("pocket.json"))));
+        AppOptions options;
+        options.dataDir = data.path();
+        options.enableStrips = false;
+        options.enableNetwork = false;
+        options.enableHotkey = false;  // 只測預覽區：不開感應條、網路與快捷鍵
+        MainWindow window(options);
+        window.show();  // 要真的排版過，連結才有畫面座標可以點
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+        // 選取這筆片段，預覽區應出現「開啟檔案」「開啟所在資料夾」兩個連結
+        auto *list = window.findChild<QTreeWidget *>();
+        list->setCurrentItem(list->findItems(QStringLiteral("[檔案] 規格書.pdf"), Qt::MatchExactly | Qt::MatchRecursive).value(0));
+        auto *preview = window.findChild<QTextBrowser *>();
+        QVERIFY(preview->toPlainText().contains(QStringLiteral("開啟檔案")));
+
+        // 攔截 file:// 網址的開啟動作，再用滑鼠事件實際點擊兩個連結
+        UrlCatcher catcher;
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), &catcher, "open");
+        const auto clickLink = [&](const QString &text) {
+            const QPoint at = anchorPoint(preview, text);
+            QVERIFY2(!at.isNull(), qPrintable(text));
+            QTest::mouseClick(preview->viewport(), Qt::LeftButton, {}, at);
+        };
+        clickLink(QStringLiteral("開啟檔案"));
+        clickLink(QStringLiteral("開啟所在資料夾"));
+        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));  // 還原，避免影響其他測試
+
+        // 預期：檔案與資料夾都交給系統開啟，而且預覽區仍停在原本的內容（沒有被換成檔案本身）
+        QCOMPARE(catcher.urls.size(), 2);
+        QCOMPARE(catcher.urls.at(0), QUrl::fromLocalFile(pdf));
+        QCOMPARE(catcher.urls.at(1), QUrl::fromLocalFile(QFileInfo(pdf).absolutePath()));
+        QVERIFY2(preview->toPlainText().contains(QStringLiteral("開啟所在資料夾")), "預覽區不應被換成檔案內容");
+    }
+
     void capturedFileKeepsItsFullContent()
     {
         // 口袋保存自己的複本：原檔刪掉之後內容仍然存在
