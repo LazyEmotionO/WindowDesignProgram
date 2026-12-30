@@ -402,7 +402,7 @@ private slots:
     }
 
     // 點 Windows 通知：PDF、Word、PPT、單一網址直接開啟；純文字、多個網址、圖片、其他檔案、一次多項則開口袋。
-    // 第一次來自不認識的 IP：即使是 PDF 也先開口袋讓使用者確認，之後同一台電腦傳來的才直接開啟
+    // 第一次來自不認識的 IP：先跳出確認視窗，選「信任並開啟」才開啟並記住這台電腦，之後就直接開啟
     void clickingNotificationOpensTheRightThing()
     {
         QTemporaryDir senderDir;
@@ -420,7 +420,7 @@ private slots:
 
         struct Case { QString id; QString text; QString file; QString opens; };  // opens 為空字串：應該開口袋
         const QList<Case> cases{
-            {QStringLiteral("t0"), {}, write(QStringLiteral("first.pdf"), "%PDF-1.4 x"), {}},  // 不認識的 IP：先開口袋
+            {QStringLiteral("t0"), {}, write(QStringLiteral("first.pdf"), "%PDF-1.4 x"), QStringLiteral("first.pdf")},  // 不認識的 IP：確認後開啟
             {QStringLiteral("t1"), {}, write(QStringLiteral("a.pdf"), "%PDF-1.4 x"), QStringLiteral("a.pdf")},
             {QStringLiteral("t2"), {}, write(QStringLiteral("b.docx"), "x"), QStringLiteral("b.docx")},
             {QStringLiteral("t3"), {}, write(QStringLiteral("c.pptx"), "x"), QStringLiteral("c.pptx")},
@@ -464,9 +464,13 @@ private slots:
             recorder.opened.clear();
             sendItemAt(i);
             QTRY_VERIFY_WITH_TIMEOUT(!notification().isEmpty(), 5000);
-            // 第一次收到標示「不認識的 IP」；點開過之後就不再標示
+            // 第一次收到標示「不認識的 IP」；選了信任之後就不再標示
             QCOMPARE(notification().contains(QStringLiteral("不認識")), i == 0);
+            if (i == 0)
+                answerNextMessageBox(QMessageBox::Yes);  // 「信任並開啟」
             clickTray();
+            QCOMPARE(m_sawMessageBox, i == 0);  // 只有不認識的電腦才會詢問
+            m_sawMessageBox = false;
             QVERIFY2(receiver.isVisible() == cases.at(i).opens.isEmpty(), qPrintable(cases.at(i).id));
             QCOMPARE(recorder.opened.size(), cases.at(i).opens.isEmpty() ? 0 : 1);
             if (!cases.at(i).opens.isEmpty())
@@ -803,6 +807,108 @@ private slots:
         auto *list = window.findChild<QTreeWidget *>();
         list->setCurrentItem(list->findItems(label, Qt::MatchExactly | Qt::MatchRecursive).value(0));
         actionOf(window, QStringLiteral("刪除"))->trigger();
+    }
+
+    // 測試機第一次收到主力機傳來的檔案，點通知時選「先在口袋查看」：不直接開檔、也不記成信任，
+    // 但口袋裡的「開啟檔案」「開啟所在資料夾」要能直接用
+    void firstFileFromUnknownComputerOpensFromThePocket()
+    {
+        QTemporaryDir senderDir;
+        QTemporaryDir receiverDir;
+        const QString pdf = senderDir.filePath(QStringLiteral("report.pdf"));
+        QFile out(pdf);
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write("%PDF-1.4 x");
+        out.close();
+        PocketStore store;
+        PocketItem item = makeItem(QStringLiteral("f1"), QString(), QStringLiteral("Group F"));
+        item.kind = QStringLiteral("files");
+        item.files = {pdf};
+        store.add(item);
+        QVERIFY(store.save(senderDir.filePath(QStringLiteral("pocket.json"))));
+        MainWindow sender(networkOptions(senderDir.path(), QStringLiteral("Sender-PC"), 45731, 45732));
+        MainWindow receiver(networkOptions(receiverDir.path(), QStringLiteral("Receiver-PC"), 45732, 45731));
+        QTRY_VERIFY_WITH_TIMEOUT(sender.findChild<QListWidget *>()->currentItem() != nullptr, 5000);
+
+        // 主力機傳送；測試機跳出「不認識的 IP」通知
+        auto *senderTree = sender.findChild<QTreeWidget *>();
+        senderTree->setCurrentItem(rowStartingWith(senderTree, QStringLiteral("[檔案]")));
+        actionOf(sender, QStringLiteral("傳送到"))->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(!receiver.property("lastNotification").toString().isEmpty(), 5000);
+        QVERIFY(receiver.property("lastNotification").toString().contains(QStringLiteral("不認識")));
+
+        // 點通知：跳出確認視窗，選「先在口袋查看」→ 開口袋並選取它，不直接開檔
+        UrlRecorder recorder;
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), &recorder, "open");
+        receiver.hide();
+        answerNextMessageBox(QMessageBox::No);
+        QVERIFY(QMetaObject::invokeMethod(&receiver, "onTrayMessageClicked"));
+        QVERIFY(m_sawMessageBox);
+        QVERIFY(receiver.isVisible());
+        QVERIFY(recorder.opened.isEmpty());
+
+        // 在口袋裡用滑鼠點預覽區的兩個連結：都要交給系統開啟
+        auto *preview = receiver.findChild<QTextBrowser *>();
+        const auto clickLink = [preview](const QString &text) {
+            const QTextCursor found = preview->document()->find(text);
+            QVERIFY2(!found.isNull(), qPrintable(text));
+            QTextCursor inside(preview->document());
+            inside.setPosition(found.selectionStart() + 1);
+            preview->setTextCursor(inside);
+            preview->ensureCursorVisible();
+            QTest::mouseClick(preview->viewport(), Qt::LeftButton, {}, preview->cursorRect(inside).center());
+        };
+        clickLink(QStringLiteral("開啟檔案"));
+        clickLink(QStringLiteral("開啟所在資料夾"));
+        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+        QVERIFY2(recorder.opened.size() == 2, qPrintable(receiver.statusBar()->currentMessage()));
+        QCOMPARE(QFileInfo(recorder.opened.at(0).toLocalFile()).fileName(), QStringLiteral("report.pdf"));
+
+        // 沒有選信任：同一台電腦再傳一次，通知仍標示「不認識的 IP」
+        receiver.setProperty("lastNotification", QString());
+        actionOf(sender, QStringLiteral("傳送到"))->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(!receiver.property("lastNotification").toString().isEmpty(), 5000);
+        QVERIFY(receiver.property("lastNotification").toString().contains(QStringLiteral("不認識")));
+    }
+
+    // 用 Ctrl+點一下取消選取後，預覽區仍顯示游標所在的片段；
+    // 它自己的「開啟所在資料夾」要能開，不能被當成陌生連結擋下來
+    void previewLinksStillWorkAfterSelectionIsCleared()
+    {
+        QTemporaryDir data;
+        const QString file = data.filePath(QStringLiteral("files/n1/notes.txt"));
+        QDir().mkpath(QFileInfo(file).absolutePath());
+        QFile out(file);
+        QVERIFY(out.open(QIODevice::WriteOnly));
+        out.write("hello");
+        out.close();
+        PocketStore store;
+        PocketItem item = makeItem(QStringLiteral("n1"), QString(), QStringLiteral("Group N"));
+        item.kind = QStringLiteral("files");
+        item.files = {file};
+        store.add(item);
+        QVERIFY(store.save(data.filePath(QStringLiteral("pocket.json"))));
+        MainWindow window(pocketOnlyOptions(data));
+        window.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&window));
+
+        // 選取片段，再按住 Ctrl 點同一列：取消選取，但它仍是目前項目，預覽內容不變
+        auto *list = window.findChild<QTreeWidget *>();
+        QTreeWidgetItem *row = rowStartingWith(list, QStringLiteral("[檔案]"));
+        list->setCurrentItem(row);
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::ControlModifier, list->visualItemRect(row).center());
+        QVERIFY(list->selectedItems().isEmpty());
+        auto *preview = window.findChild<QTextBrowser *>();
+        QVERIFY(preview->toPlainText().contains(QStringLiteral("開啟所在資料夾")));
+
+        // 點「開啟所在資料夾」：應該交給系統開啟（攔截下來記錄，不會真的開檔案總管）
+        UrlRecorder recorder;
+        QDesktopServices::setUrlHandler(QStringLiteral("file"), &recorder, "open");
+        emit preview->anchorClicked(QUrl::fromLocalFile(QFileInfo(file).absolutePath()));
+        QDesktopServices::unsetUrlHandler(QStringLiteral("file"));
+        QCOMPARE(recorder.opened.size(), 1);
+        QVERIFY2(!window.statusBar()->currentMessage().contains(QStringLiteral("為了安全")),
+                 qPrintable(window.statusBar()->currentMessage()));
     }
 
     // 刪除「從別台電腦收到」的檔案片段：接收資料夾裡的檔案移到資源回收筒（刪錯還能還原）。

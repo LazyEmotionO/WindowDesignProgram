@@ -48,7 +48,7 @@ struct ReceiveNotice
     QString itemId;  // 口袋片段的 ID（點通知時用來找到它）
     QString senderName;  // 傳送端的電腦名稱
     QString address;  // 傳送端的 IP 位址（取自實際連線，不是對方自己填的）
-    bool knownSender = true;  // 以前點開過這台電腦（名稱 + IP）傳來的東西；false 時顯示「不認識的 IP」
+    bool knownSender = true;  // 使用者以前選過信任這台電腦（名稱 + IP 都相同）；false 時顯示「不認識的 IP」
     QString description;  // 傳了什麼，例如「檔案：報告.pdf（1.2 MB）」
 };
 
@@ -156,6 +156,7 @@ private:
     AppOptions m_options;  // 命令列設定
     PocketStore m_store;  // 口袋資料
     DragMonitor m_dragMonitor;  // 全域拖曳偵測
+    QString m_previewItemId;  // 預覽區目前顯示的片段 ID；沒有選取時也可能是游標所在的片段，多選或空白時為空
     QStringList m_officeRequested;  // 已經要求轉檔的 Word / PowerPoint 檔
     QTimer m_officeDelay;  // 選到 Word / PowerPoint 後稍等一下才轉檔，快速滑過清單時不會一直啟動 Office
     PdfPreview m_pdfPreview;  // 在背景把 PDF 轉成圖片，給預覽區顯示

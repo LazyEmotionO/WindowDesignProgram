@@ -24,6 +24,7 @@
 #include "testlog.h"
 #include "uiaurl.h"
 
+#include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
 #include <QBuffer>
@@ -71,7 +72,7 @@ constexpr int kMinEdgeLength = 200;  // 比 200 邏輯像素短的邊緣不放�
 const QString kReceiveAlertKey = QStringLiteral("receiveAlert");  // settings.ini 中「收到內容時跳出提醒」的欄位名稱
 const QString kPreviewScheme = QStringLiteral("edgeflow-preview");  // 預覽區「再試一次」連結使用的自訂網址開頭
 const QString kPrepareOfficeKey = QStringLiteral("prepareOfficePreview");  // settings.ini 中「收到 Word、PPT 時先準備預覽」的欄位名稱
-const QString kKnownSendersKey = QStringLiteral("knownSenders");  // settings.ini 中「點開過的電腦」清單（名稱|IP）
+const QString kKnownSendersKey = QStringLiteral("knownSenders");  // settings.ini 中「信任的電腦」清單（名稱|IP），在確認視窗選「信任並開啟」時加入
 constexpr int kTrayRecentMs = 30000;  // Windows 通知出現後 30 秒內點，才直接開啟檔案
 constexpr int kIdRole = Qt::UserRole;  // 清單項目中存放 ID 的資料角色（Qt::UserRole 是自訂資料的起始編號）
 
@@ -624,7 +625,7 @@ void MainWindow::createCentralWidget()
     m_officeDelay.setSingleShot(true);
     m_officeDelay.setInterval(400);
     connect(&m_officeDelay, &QTimer::timeout, this, [this] {
-        const PocketItem *item = m_store.find(selectedItemId());
+        const PocketItem *item = m_store.find(m_previewItemId);  // 預覽區正在顯示的片段
         if (!item)
             return;
         bool added = false;
@@ -639,7 +640,7 @@ void MainWindow::createCentralWidget()
     });
     // 轉好了：如果使用者還在看這個片段，就更新預覽
     const auto previewReady = [this](const QString &path) {
-        const PocketItem *item = m_store.find(selectedItemId());
+        const PocketItem *item = m_store.find(m_previewItemId);
         if (item && item->files.contains(path))
             refreshPreview();
     };
@@ -1155,30 +1156,44 @@ void MainWindow::onSendFinished(const QString &transferId, bool ok, qint64 bytes
 //   一個 PDF / Word / PowerPoint → 用電腦上對應的程式開啟
 //   一個網址                     → 用預設瀏覽器開啟
 //   純文字、圖片、其他檔案、一次好幾項或好幾個網址 → 開啟口袋並選取最新的一項
-// 第一次來自不認識的 IP 時，不論是什麼都先開口袋：傳送目前沒有配對確認，
-// 先讓使用者在口袋看過出處與內容，再決定要不要開啟。之後同一台電腦傳來的才直接開啟。
+// 第一次來自不認識的電腦、而且是可以直接開啟的內容時，先跳出確認視窗問使用者信不信任這台電腦
+// （傳送目前沒有配對確認）：選「信任並開啟」才開啟並記住它，之後它傳來的內容點通知就直接開啟；
+// 選「先在口袋查看」則只開口袋，也不記成信任。信任只能由這個視窗明確選擇，點通知本身不算。
 void MainWindow::openReceived(const ReceiveNotice &notice, int count)
 {
     m_trayCount = 0;  // 已經處理過了：之後再點 Windows 通知只開口袋，不會重複開同一個檔案
-    // 使用者願意點開，代表認識這台電腦：記下來，下次不再標示「不認識的 IP」（最多記 200 台）
-    QSettings settings(settingsPath(), QSettings::IniFormat);
-    QStringList known = settings.value(kKnownSendersKey).toStringList();
-    const QString key = senderKey(notice.senderName, notice.address);
-    if (!known.contains(key)) {
-        known.append(key);
-        settings.setValue(kKnownSendersKey, known.mid(qMax<qsizetype>(0, known.size() - 200)));
+    const PocketItem *item = m_store.find(notice.itemId);
+    const QUrl target = item && count == 1 ? directOpenTarget(*item) : QUrl();
+    bool trusted = notice.knownSender;
+    if (!trusted && !target.isEmpty()) {
+        QMessageBox box(QMessageBox::Question, tr("不認識的電腦"),
+                        tr("第一次收到「%1」（IP：%2）傳來的內容：\n%3\n\n"
+                           "這是你信任的電腦嗎？信任後會直接開啟，之後它傳來的內容，點通知也會直接開啟。")
+                            .arg(notice.senderName.simplified(), notice.address, notice.description),
+                        QMessageBox::Yes | QMessageBox::No, this);
+        box.button(QMessageBox::Yes)->setText(tr("信任並開啟"));
+        box.button(QMessageBox::No)->setText(tr("先在口袋查看"));
+        box.setDefaultButton(QMessageBox::No);  // 直接按 Enter 或 Esc 都是比較保守的「先在口袋查看」
+        box.setEscapeButton(QMessageBox::No);
+        trusted = box.exec() == QMessageBox::Yes;
+        if (trusted) {
+            // 記下這台電腦（名稱 + IP 都相同才算同一台），下次不再標示「不認識的 IP」（最多記 200 台）
+            QSettings settings(settingsPath(), QSettings::IniFormat);
+            QStringList known = settings.value(kKnownSendersKey).toStringList();
+            const QString key = senderKey(notice.senderName, notice.address);
+            if (!known.contains(key)) {
+                known.append(key);
+                settings.setValue(kKnownSendersKey, known.mid(qMax<qsizetype>(0, known.size() - 200)));
+            }
+        }
     }
 
-    const PocketItem *item = m_store.find(notice.itemId);
-    const bool canOpenDirectly = item && count == 1 && notice.knownSender;  // 不認識的電腦：不直接開啟
-    const QUrl target = canOpenDirectly ? directOpenTarget(*item) : QUrl();
-    if (!target.isEmpty() && QDesktopServices::openUrl(target))
+    if (trusted && !target.isEmpty() && QDesktopServices::openUrl(target))
         return;  // 已經直接開啟，不用再跳出口袋
     showPocket();
     selectItem(notice.itemId);
-    if (!notice.knownSender && count == 1)
-        statusBar()->showMessage(tr("第一次收到 %1（%2）傳來的內容，請先確認出處再開啟；之後這台電腦傳來的會直接開啟")
-                                     .arg(notice.senderName.simplified(), notice.address), 10000);
+    if (!trusted && !target.isEmpty())
+        statusBar()->showMessage(tr("已先在口袋顯示，確認出處後可以按「開啟檔案」開啟"), 10000);
     else if (!target.isEmpty())
         statusBar()->showMessage(tr("無法直接開啟，請確認電腦有安裝可以開啟它的程式：%1").arg(target.toDisplayString(QUrl::PreferLocalFile)), 10000);
 }
@@ -1407,13 +1422,15 @@ QString MainWindow::pdfPreviewHtml(const PdfPages &pdf)
 
 // 按下預覽區的連結。
 //   http / https：用瀏覽器開啟
-//   檔案、資料夾：只開目前這個片段的檔案與它所在的資料夾，而且不開程式檔。
+//   檔案、資料夾：只開預覽區正在顯示的片段的檔案與它所在的資料夾，而且不開程式檔。
 //     出處網址可能是別台電腦傳來的，如果寫成 file:///...exe，點了也不會執行
+// 「正在顯示的片段」用 m_previewItemId，不用選取狀態：沒有選取時預覽區仍會顯示游標所在的片段，
+// 用選取狀態判斷的話，它自己的檔案連結也會被當成陌生連結擋下來。
 void MainWindow::openPreviewLink(const QUrl &url)
 {
     // 「再試一次」：找出是哪個檔案，忘記上次的結果並重新轉檔
     if (url.scheme() == kPreviewScheme) {
-        const PocketItem *item = m_store.find(selectedItemId());
+        const PocketItem *item = m_store.find(m_previewItemId);
         const QString path = item ? item->files.value(url.path().toInt()) : QString();
         if (PdfPreview::officeApp(path).isEmpty())
             return;
@@ -1424,7 +1441,7 @@ void MainWindow::openPreviewLink(const QUrl &url)
     bool allowed = url.scheme() == QLatin1String("http") || url.scheme() == QLatin1String("https");
     if (url.isLocalFile()) {
         const QString path = QDir::cleanPath(url.toLocalFile());
-        const PocketItem *item = m_store.find(selectedItemId());
+        const PocketItem *item = m_store.find(m_previewItemId);
         const QStringList files = item ? item->files : QStringList();
         for (const QString &file : files) {
             const QFileInfo info(file);
@@ -1445,6 +1462,7 @@ void MainWindow::openPreviewLink(const QUrl &url)
 // 多選時的預覽：列出選了哪些片段（最多 50 筆），刪除前可以再確認一次
 void MainWindow::showSelectionSummary(const QStringList &ids)
 {
+    m_previewItemId.clear();  // 多選清單沒有單一片段的連結
     constexpr int kMaxListed = 50;
     QString html = tr("<h3>已選取 %1 個片段</h3>"
                       "<p>按 <b>Delete</b> 一次刪除。複製與傳送一次只能選一個片段。</p><ol>")
@@ -1482,6 +1500,7 @@ QString MainWindow::extraSourceRows(const PocketItem &item) const
 void MainWindow::showItem(const QString &id)
 {
     const PocketItem *item = id.isEmpty() ? nullptr : m_store.find(id);
+    m_previewItemId = item ? id : QString();  // 記下預覽區顯示的是哪個片段（連結與轉檔都以它為準）
     if (!item) {
         m_preview->setHtml(tr("<h3>EdgeFlow 口袋</h3>"
                               "<p>把網頁文字、圖片或檔案<b>拖到螢幕最左邊放開</b>，就會連同出處收進這裡。</p>"
