@@ -145,6 +145,16 @@ TransferHeader provenanceHeader(const SourceInfo &source, const QDateTime &captu
     return header;
 }
 
+// 這些片段之中，有沒有從別台電腦收到的檔案或圖片（刪除時會移到資源回收筒，確認視窗要先說明）
+bool containsReceivedFiles(const QList<PocketItem> &items)
+{
+    for (const PocketItem &item : items) {
+        if (!item.receivedFrom.isEmpty() && (item.kind == QLatin1String("image") || !item.files.isEmpty()))
+            return true;
+    }
+    return false;
+}
+
 constexpr int kSendUrlWaitMs = 1500;  // 傳送前最多等 1.5 秒讀瀏覽器網址列，讀不到就照樣送出
 constexpr qint64 kMaxPocketCopyBytes = 200LL * 1024 * 1024;  // 單次收進口袋的檔案複本上限（200 MB），超過的保留原位置
 
@@ -1316,34 +1326,43 @@ void MainWindow::deleteSelected()
     const QStringList ids = selectedItemIds();
     if (ids.isEmpty())
         return;
-    if (ids.size() > 1
-        && QMessageBox::question(this, tr("刪除片段"), tr("確定要刪除選取的 %1 個片段嗎？").arg(ids.size())) != QMessageBox::Yes)
-        return;
-    // 先複製一份要刪除的片段資料（刪除後就找不到了），之後用來清除複本
+    // 先複製一份要刪除的片段資料（刪除後就找不到了），之後用來清理檔案
     QList<PocketItem> removedItems;
     for (const QString &id : ids) {
         if (const PocketItem *item = m_store.find(id))
             removedItems.append(*item);
     }
+    // 2 筆以上先確認；其中有收到的檔案時，一併說明檔案會移到資源回收筒
+    if (ids.size() > 1) {
+        QString question = tr("確定要刪除選取的 %1 個片段嗎？").arg(ids.size());
+        if (containsReceivedFiles(removedItems))
+            question += tr("\n從別台電腦收到的檔案會一併移到資源回收筒。");
+        if (QMessageBox::question(this, tr("刪除片段"), question) != QMessageBox::Yes)
+            return;
+    }
     const int removed = m_store.removeItems(ids);
-    deletePocketCopies(removedItems);
-    statusBar()->showMessage(tr("已刪除 %1 個片段").arg(removed), 4000);
+    showDeletionResult(removed, deletePocketCopies(removedItems));
 }
 
 // 清空口袋（先確認）
 void MainWindow::clearPocket()
 {
-    if (QMessageBox::question(this, tr("清空口袋"), tr("確定要刪除口袋中的 %1 個片段嗎？").arg(m_store.items().size()))
-        == QMessageBox::Yes) {
-        const QList<PocketItem> removedItems = m_store.items();
+    const QList<PocketItem> removedItems = m_store.items();
+    QString question = tr("確定要刪除口袋中的 %1 個片段嗎？").arg(removedItems.size());
+    if (containsReceivedFiles(removedItems))
+        question += tr("\n從別台電腦收到的檔案會一併移到資源回收筒。");
+    if (QMessageBox::question(this, tr("清空口袋"), question) == QMessageBox::Yes) {
         m_store.clear();
-        deletePocketCopies(removedItems);
+        showDeletionResult(removedItems.size(), deletePocketCopies(removedItems));
     }
 }
 
-// 刪除口袋替這些片段保存的截圖與檔案複本。只刪口袋自己資料夾（images/、files/）裡的檔案；
-// 原始檔案、「下載\EdgeFlow」裡收到的檔案一律不動。
-void MainWindow::deletePocketCopies(const QList<PocketItem> &items) const
+// 刪除片段時一併清理檔案，依檔案所在位置分成三種處理：
+//  1. 口袋自己保存的截圖與檔案複本（images/、files/）→ 直接刪除
+//  2. 從別台電腦收到、存在接收資料夾（「下載\EdgeFlow」）的檔案 → 移到資源回收筒，刪錯還能還原
+//  3. 其他位置的檔案（使用者的原始檔案）→ 一律不動
+// 第 2 種只處理接收時建立的片段（有「傳送自」）；自己收集的片段即使檔案剛好在接收資料夾也不動。
+MainWindow::CleanupResult MainWindow::deletePocketCopies(const QList<PocketItem> &items)
 {
     // 判斷 path 是否位於 folder 之內（Windows 的路徑不分大小寫）
     const auto inside = [](const QString &path, const QString &folder) {
@@ -1351,18 +1370,58 @@ void MainWindow::deletePocketCopies(const QList<PocketItem> &items) const
         const QString base = QDir::cleanPath(QFileInfo(folder).absoluteFilePath()) + QLatin1Char('/');
         return file.startsWith(base, Qt::CaseInsensitive);
     };
+    CleanupResult result;
+    // 收到的檔案移到資源回收筒；移不動（例如正被其他程式開啟）就記下檔名，檔案留在原處
+    const auto trashIfReceived = [&](const PocketItem &item, const QString &path) {
+        if (item.receivedFrom.isEmpty() || !inside(path, receiveDir()) || !QFileInfo::exists(path))
+            return;
+        const bool moved = m_moveToTrash ? m_moveToTrash(path) : QFile::moveToTrash(path);
+        if (moved)
+            ++result.trashed;
+        else
+            result.failed.append(QFileInfo(path).fileName());
+    };
     for (const PocketItem &item : items) {
-        if (item.kind == QLatin1String("image") && inside(item.imagePath, imageDir()))
-            QFile::remove(item.imagePath);
+        if (item.kind == QLatin1String("image")) {
+            if (inside(item.imagePath, imageDir()))
+                QFile::remove(item.imagePath);  // 1. 口袋自己的截圖
+            else
+                trashIfReceived(item, item.imagePath);  // 2. 收到的圖片
+        }
         for (const QString &file : item.files) {
             if (inside(file, filesDir()))
-                QFile::remove(file);
+                QFile::remove(file);  // 1. 口袋自己的檔案複本
+            else
+                trashIfReceived(item, file);  // 2. 收到的檔案
         }
         // 移除已經清空的 files/<片段ID>/ 資料夾；ID 含有路徑字元時跳過，避免刪到其他位置
         if (!item.id.isEmpty() && !item.id.contains(QLatin1Char('/')) && !item.id.contains(QLatin1Char('\\'))
             && !item.id.startsWith(QLatin1Char('.')))
             QDir(filesDir()).rmdir(item.id);  // rmdir 只會刪除空資料夾
     }
+    return result;
+}
+
+// 狀態列顯示刪除結果，例如「已刪除 2 個片段，收到的檔案（1 個）已移到資源回收筒」。
+// 有檔案移不動時顯示久一點，並說明要使用者自己處理。
+void MainWindow::showDeletionResult(int removed, const CleanupResult &result)
+{
+    QString message = tr("已刪除 %1 個片段").arg(removed);
+    if (result.trashed > 0)
+        message += tr("，收到的檔案（%1 個）已移到資源回收筒").arg(result.trashed);
+    if (!result.failed.isEmpty()) {
+        message += tr("；%1 無法移到資源回收筒（可能正被其他程式開啟），請關閉後自行刪除")
+                       .arg(result.failed.join(QStringLiteral("、")));
+        statusBar()->showMessage(message, 15000);
+        return;
+    }
+    statusBar()->showMessage(message, 6000);
+}
+
+// 測試用：換掉「移到資源回收筒」的方式
+void MainWindow::setTrashHandler(TrashHandler handler)
+{
+    m_moveToTrash = std::move(handler);
 }
 
 // 預覽區的連結被點擊：交給系統用預設方式開啟——

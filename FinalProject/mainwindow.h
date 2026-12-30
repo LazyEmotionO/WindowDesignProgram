@@ -51,6 +51,11 @@ public:
 
     void showPocket();  // 顯示口袋視窗並帶到最前面
 
+    // 把檔案移到資源回收筒的方式（成功回傳 true）。預設用 QFile::moveToTrash；
+    // 測試時換成假的，避免真的把檔案丟進使用者的資源回收筒
+    using TrashHandler = std::function<bool(const QString &path)>;
+    void setTrashHandler(TrashHandler handler);
+
 protected:
     void closeEvent(QCloseEvent *event) override;  // 按 X 時縮到系統匣，而不是結束程式
 
@@ -109,7 +114,13 @@ private:
     void exportMarkdown();  // 匯出 Markdown
     void deleteSelected();  // 刪除選取的片段
     void clearPocket();  // 清空口袋
-    void deletePocketCopies(const QList<PocketItem> &items) const;  // 刪除口袋自己保存的截圖與檔案複本
+    // 刪除片段時清理檔案的結果
+    struct CleanupResult {
+        int trashed = 0;     // 移到資源回收筒的「收到的檔案」數量
+        QStringList failed;  // 無法移到資源回收筒的檔名（例如正被其他程式開啟）
+    };
+    CleanupResult deletePocketCopies(const QList<PocketItem> &items);  // 刪除口袋自己的截圖與檔案複本；收到的檔案移到資源回收筒
+    void showDeletionResult(int removed, const CleanupResult &result);  // 狀態列顯示刪除了幾筆、檔案如何處理
     void sendSelected();  // 傳送選取的片段
     void copySelected();  // 把選取的片段放回剪貼簿
     void openPreviewLink(const QUrl &url);  // 預覽區的連結交給系統開啟（檔案、資料夾、網址）
@@ -135,6 +146,7 @@ private:
     QTimer m_autosave;  // 口袋變動後 400 ms 自動存檔
     bool m_quitting = false;  // 正在結束程式（此時關閉視窗不縮到系統匣）
     bool m_trayHintShown = false;  // 是否已顯示過「仍在執行」的提示
+    TrashHandler m_moveToTrash;  // 移到資源回收筒的方式；沒設定時用 QFile::moveToTrash
 
     // 介面元件
     QTreeWidget *m_tree = nullptr;  // 片段清單（實際型別是 .cpp 裡的 PocketTree）

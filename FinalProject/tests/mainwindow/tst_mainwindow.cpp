@@ -3,7 +3,7 @@
 // ----------------------------------------------------------------------------
 // 建立真正的 MainWindow，用 QTest 直接把滑鼠點擊與按鍵事件送進元件，
 // 驗證多選、刪除、右鍵選單、兩個視窗互傳並保留出處、檔案內容保存、
-// 預覽連結交給系統開啟等流程。
+// 預覽連結交給系統開啟、刪除時把收到的檔案移到資源回收筒等流程。
 // 請以 QT_QPA_PLATFORM=offscreen 執行：視窗不會出現在螢幕上，
 // 也不會用到真實的滑鼠、鍵盤與剪貼簿。
 // ============================================================================
@@ -25,6 +25,7 @@
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
+#include <QStatusBar>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTextBlock>
@@ -479,6 +480,102 @@ private slots:
         actionOf(window, QStringLiteral("刪除"))->trigger();
         QVERIFY(list->findItems(QStringLiteral("[檔案] received.txt"), Qt::MatchExactly | Qt::MatchRecursive).isEmpty());
         QVERIFY(QFile::exists(received));
+    }
+
+    // 準備一筆檔案片段：檔案放在接收資料夾（<data>/received/）裡，並存成 pocket.json。
+    // receivedFrom 不是空字串時，代表這筆是從別台電腦收到的。回傳檔案路徑；失敗回傳空字串。
+    static QString prepareReceiveFolderItem(const QTemporaryDir &data, const QString &name, const QString &receivedFrom)
+    {
+        const QString path = data.filePath(QStringLiteral("received/") + name);
+        QDir().mkpath(QFileInfo(path).absolutePath());
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly))
+            return {};
+        file.write("received content");
+        file.close();
+
+        PocketStore store;
+        PocketItem item = makeItem(QStringLiteral("r1"), QString(), name + QStringLiteral(" - 檔案總管"));
+        item.kind = QStringLiteral("files");
+        item.files = {path};
+        item.receivedFrom = receivedFrom;
+        store.add(item);
+        return store.save(data.filePath(QStringLiteral("pocket.json"))) ? path : QString();
+    }
+
+    // 只開口袋視窗本身的設定（不開感應條、網路與快捷鍵），資料放在 data 裡
+    static AppOptions pocketOnlyOptions(const QTemporaryDir &data)
+    {
+        AppOptions options;
+        options.dataDir = data.path();
+        options.enableStrips = false;
+        options.enableNetwork = false;
+        options.enableHotkey = false;
+        return options;
+    }
+
+    // 選取清單中標籤為 label 的片段，按下「刪除」
+    static void deleteByLabel(MainWindow &window, const QString &label)
+    {
+        auto *list = window.findChild<QTreeWidget *>();
+        list->setCurrentItem(list->findItems(label, Qt::MatchExactly | Qt::MatchRecursive).value(0));
+        actionOf(window, QStringLiteral("刪除"))->trigger();
+    }
+
+    // 刪除「從別台電腦收到」的檔案片段：接收資料夾裡的檔案移到資源回收筒（刪錯還能還原）。
+    // 用假的資源回收筒記下要移動的檔案，不會真的丟進使用者的資源回收筒。
+    void deletingReceivedFileMovesItToTrash()
+    {
+        QTemporaryDir data;
+        const QString received = prepareReceiveFolderItem(data, QStringLiteral("報告.pdf"), QStringLiteral("另一台電腦"));
+        QVERIFY(!received.isEmpty());
+        MainWindow window(pocketOnlyOptions(data));
+        QStringList trashed;
+        window.setTrashHandler([&trashed](const QString &path) {
+            trashed.append(path);
+            return true;
+        });
+
+        deleteByLabel(window, QStringLiteral("[檔案] 報告.pdf"));
+
+        QCOMPARE(trashed, QStringList{received});
+        QVERIFY2(window.statusBar()->currentMessage().contains(QStringLiteral("資源回收筒")),
+                 qPrintable(window.statusBar()->currentMessage()));
+    }
+
+    // 收到的檔案正被其他程式開啟、無法移到資源回收筒時：檔案留著，狀態列說明是哪個檔案
+    void receivedFileThatCannotBeTrashedIsReported()
+    {
+        QTemporaryDir data;
+        const QString received = prepareReceiveFolderItem(data, QStringLiteral("報告.pdf"), QStringLiteral("另一台電腦"));
+        QVERIFY(!received.isEmpty());
+        MainWindow window(pocketOnlyOptions(data));
+        window.setTrashHandler([](const QString &) { return false; });  // 模擬移動失敗
+
+        deleteByLabel(window, QStringLiteral("[檔案] 報告.pdf"));
+
+        QVERIFY(QFile::exists(received));
+        QVERIFY2(window.statusBar()->currentMessage().contains(QStringLiteral("報告.pdf")),
+                 qPrintable(window.statusBar()->currentMessage()));
+    }
+
+    // 自己收集的片段（沒有「傳送自」）即使檔案剛好位在接收資料夾，也不能被移到資源回收筒
+    void ownSnippetInReceiveFolderIsNeverTrashed()
+    {
+        QTemporaryDir data;
+        const QString path = prepareReceiveFolderItem(data, QStringLiteral("自己的.pdf"), QString());
+        QVERIFY(!path.isEmpty());
+        MainWindow window(pocketOnlyOptions(data));
+        QStringList trashed;
+        window.setTrashHandler([&trashed](const QString &file) {
+            trashed.append(file);
+            return true;
+        });
+
+        deleteByLabel(window, QStringLiteral("[檔案] 自己的.pdf"));
+
+        QVERIFY(trashed.isEmpty());
+        QVERIFY(QFile::exists(path));
     }
 
     // 在已選取的範圍內按右鍵，保留原本的多選
